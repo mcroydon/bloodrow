@@ -36,6 +36,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("  bloodrow server   [--config bloodrow.{toml,yml,json}] [--listen 127.0.0.1:8200] [--data ./dbs]")
     out_ln("                    [--name br0] [--nodes h1:p1,...] [--bloodpact bp1:p1,...] [--b4 127.0.0.1:9000]")
     out_ln("                    [--b4-bucket bloodrow-snapshots] [--tls-cert cert.pem --tls-key key.pem] [--readonly]")
+    out_ln("                    [--peer-ca ca.pem --peer-cert node.pem --peer-key node.key [--peer-sni host]]")
     out_ln("  bloodrow db       <create|list|drop|info> [name] [--endpoint 127.0.0.1:8200] [--token TOK]")
     out_ln("  bloodrow query    <db> <sql> [--endpoint 127.0.0.1:8200] [--token TOK]")
     out_ln("  bloodrow migrate  <db> <name> <sql|@file.sql> [--endpoint 127.0.0.1:8200] [--token TOK]")
@@ -134,6 +135,10 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             else if a == "--b4-secret-key" && i + 1u64 < args.len() { cfg.b4_secret_key = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--tls-cert" && i + 1u64 < args.len() { cfg.tls_cert = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--tls-key" && i + 1u64 < args.len() { cfg.tls_key = args[i + 1u64].clone(); i = i + 2u64 }
+            else if a == "--peer-ca" && i + 1u64 < args.len() { cfg.peer_ca = args[i + 1u64].clone(); i = i + 2u64 }
+            else if a == "--peer-cert" && i + 1u64 < args.len() { cfg.peer_cert = args[i + 1u64].clone(); i = i + 2u64 }
+            else if a == "--peer-key" && i + 1u64 < args.len() { cfg.peer_key = args[i + 1u64].clone(); i = i + 2u64 }
+            else if a == "--peer-sni" && i + 1u64 < args.len() { cfg.peer_sni = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--token" && i + 1u64 < args.len() { cfg.tokens.push(rowconfig.ApiToken { token: args[i + 1u64].clone(), readonly: false, databases: [] }); i = i + 2u64 }
             else if a == "--readonly" { cfg.readonly_replica = true; i = i + 1u64 }
             else { i = i + 1u64 }

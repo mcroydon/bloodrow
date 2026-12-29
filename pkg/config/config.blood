@@ -28,6 +28,10 @@ pub struct Config {
     pub readonly_replica: bool
     pub tls_cert: str
     pub tls_key: str
+    pub peer_ca: str
+    pub peer_cert: str
+    pub peer_key: str
+    pub peer_sni: str
     pub cluster_nodes: Vec<str>
     pub cluster_token: str
     pub bloodpact_addrs: Vec<str>
@@ -50,6 +54,10 @@ pub fn Config.default() -> Config {
         readonly_replica: false,
         tls_cert: "",
         tls_key: "",
+        peer_ca: "",
+        peer_cert: "",
+        peer_key: "",
+        peer_sni: "localhost",
         cluster_nodes: [],
         cluster_token: "",
         bloodpact_addrs: [],
@@ -138,6 +146,10 @@ priv fn apply_str_kv(mut cfg: Config, key: str, val: str) fails { Error } {
     else if key == "advertise" || key == "advertise_addr" { cfg.advertise_addr = val.clone() }
     else if key == "tls_cert" { cfg.tls_cert = val.clone() }
     else if key == "tls_key" { cfg.tls_key = val.clone() }
+    else if key == "peer_ca" { cfg.peer_ca = val.clone() }
+    else if key == "peer_cert" { cfg.peer_cert = val.clone() }
+    else if key == "peer_key" { cfg.peer_key = val.clone() }
+    else if key == "peer_sni" { cfg.peer_sni = val.clone() }
     else if key == "nodes" || key == "cluster_nodes" { cfg.cluster_nodes = split_csv(val) }
     else if key == "cluster_token" { cfg.cluster_token = val.clone() }
     else if key == "bloodpact" || key == "bloodpact_addrs" { cfg.bloodpact_addrs = split_csv(val) }
@@ -248,9 +260,10 @@ priv fn parse_toml_config(text: str) -> Config fails { Error } {
 }
 
 priv fn apply_yaml_mapping(mut cfg: Config, doc: yaml.Doc, node: yaml.NodeId) fails { Error } {
-    let skeys: [str; 15] = [
+    let skeys: [str; 19] = [
         "listen", "bind_host", "data_dir", "node_name", "advertise",
-        "tls_cert", "tls_key", "cluster_token", "bloodpact_token", "b4_endpoint", "b4_bucket",
+        "tls_cert", "tls_key", "peer_ca", "peer_cert", "peer_key", "peer_sni",
+        "cluster_token", "bloodpact_token", "b4_endpoint", "b4_bucket",
         "b4_access_key", "b4_secret_key", "token", "name",
     ]
     for k in skeys {

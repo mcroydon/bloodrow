@@ -2,6 +2,13 @@
 
 All notable changes to `bloodrow` are documented here.
 
+## [0.3.0] - 2026-12-29
+
+### Added
+- **Pure-Blood Peer mTLS 1.3 (`pkg/engine/peer_mtls.blood`, `pkg/server/tls.blood`):** Full TLS 1.3 (`pkg/tls`) + in-tunnel `MTLS1`/`AUTH1` CA-verified X.509 client-certificate challenge-response authentication (`--peer-ca`, `--peer-cert`, `--peer-key`, `--peer-sni`, plus `.toml`/`.yml`/`.json` config support) across `bloodrow` HRW write-forwarding hops, with zero FFI and `0 unsafe`. Untrusted peer certificates are rejected before any HTTP/SQL traffic is parsed.
+- **End-to-End OpenTelemetry Tracing (`pkg/server/otel.blood`):** Pure-Blood `pkg/otel` W3C `traceparent` extraction, response header echo, forwarded-hop trace propagation, and OTLP/HTTP JSON span export (`OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME`, `db.system=sqlite`).
+- **Live Peer mTLS 1.3 + OTEL Conformance Probe (`tools/conformance/mtls_otel_probe.py`):** Wired into `.github/workflows/ci.yml`, verifying trusted peer mTLS health, untrusted rogue-CA rejection, live Blood-to-Blood HRW write forwarding over Peer mTLS 1.3, and OTLP/HTTP JSON trace delivery (`5/5` probes + full conformance suite + `10/10` unit tests + `0` lint findings).
+
 ## [0.2.0] - 2026-12-29
 
 ### Performance (482× Single-Write Speedup, 347× Batch Speedup)

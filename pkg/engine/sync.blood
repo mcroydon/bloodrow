@@ -351,16 +351,23 @@ pub struct ForwardReq {
     pub path: str
     pub auth_header: str
     pub cluster_token: str
+    pub traceparent: str
+    pub peer_tls: Option<PeerTlsConfig>
 }
 
 /// Proxies a write HTTP request to `req.target_node` (when a write arrives on a non-primary HRW node).
 /// Always attaches `X-Bloodrow-Hop: 1` to prevent forwarding loops and optional `X-Bloodrow-Cluster-Token`.
+/// When `req.peer_tls` is configured, uses Pure-Blood Peer mTLS 1.3 (`pkg/tls` + `MTLS1`/`AUTH1`).
 pub fn forward_http_request(
     req: ForwardReq,
     body: [u8],
-) -> Option<(u16, Vec<u8>)> needs { std.sys.Net } {
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let auth_line = if req.auth_header.is_empty() { "" } else { "Authorization: ${req.auth_header}\r\n" }
     let ctok_line = if req.cluster_token.is_empty() { "" } else { "X-Bloodrow-Cluster-Token: ${req.cluster_token}\r\n" }
-    let hdr = "Content-Type: application/json\r\nX-Bloodrow-Hop: 1\r\n${auth_line}${ctok_line}"
-    http_exchange(HttpReq { addr: req.target_node.clone(), method: req.method.clone(), path: req.path.clone(), headers: hdr }, body)
+    let tp_line = if req.traceparent.is_empty() { "" } else { "traceparent: ${req.traceparent}\r\n" }
+    let hdr = "Content-Type: application/json\r\nX-Bloodrow-Hop: 1\r\n${auth_line}${ctok_line}${tp_line}"
+    match req.peer_tls {
+        .Some(pt) => peer_mtls_exchange(req.target_node, pt, req.method, req.path, hdr, body)
+        .None => http_exchange(HttpReq { addr: req.target_node.clone(), method: req.method.clone(), path: req.path.clone(), headers: hdr }, body)
+    }
 }

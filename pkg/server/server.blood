@@ -178,6 +178,7 @@ priv struct ParsedHttpReq {
     bookmark_hdr: str
     hop_hdr: str
     cluster_tok_hdr: str
+    traceparent_hdr: str
 }
 
 priv fn map_proto_err(err: rowproto.Error) -> HttpResponse {
@@ -206,7 +207,7 @@ priv fn try_forward_write(
     db: str,
     http_req: ParsedHttpReq,
     body: [u8],
-) -> Option<HttpResponse> needs { std.sys.Net } {
+) -> Option<HttpResponse> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let ranked = store.ranked_nodes_for(db)
     if ranked.len() <= 1u64 || store.config.advertise_addr.is_empty() { return .None }
     if ranked[0] == store.config.advertise_addr { return .None }
@@ -226,6 +227,16 @@ priv fn try_forward_write(
             if !config.bloodpact_addrs.is_empty() { return .None }
             return .Some(err_resp("502 Bad Gateway", "primary_unreachable", "HRW primary unreachable and no bloodpact failover configured."))
         }
+        let peer_tls_opt: Option<rowstore.PeerTlsConfig> = if !config.peer_ca.is_empty() && !config.peer_cert.is_empty() && !config.peer_key.is_empty() {
+            .Some(rowstore.PeerTlsConfig {
+                ca_path: config.peer_ca.clone(),
+                cert_path: config.peer_cert.clone(),
+                key_path: config.peer_key.clone(),
+                sni: config.peer_sni.clone(),
+            })
+        } else {
+            .None
+        }
         match rowstore.forward_http_request(
             rowstore.ForwardReq {
                 target_node: ranked[i].clone(),
@@ -233,6 +244,8 @@ priv fn try_forward_write(
                 path: http_req.path.clone(),
                 auth_header: http_req.auth_hdr.clone(),
                 cluster_token: config.cluster_token.clone(),
+                traceparent: http_req.traceparent_hdr.clone(),
+                peer_tls: peer_tls_opt,
             },
             body,
         ) {
@@ -260,7 +273,7 @@ priv fn handle_request(
     config: rowconfig.Config,
     http_req: ParsedHttpReq,
     body: [u8],
-) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let method = http_req.method
     let path = http_req.path
     let auth_hdr = http_req.auth_hdr
@@ -441,9 +454,9 @@ priv fn status_line_for(code: u16) -> str {
     else { "${code} Status" }
 }
 
-/// Runs the `bloodrow` HTTP/1.1 Keep-Alive (or native TLS 1.3 HTTPS) rowserver.
+/// Runs the `bloodrow` HTTP/1.1 Keep-Alive (or native TLS 1.3 / Peer mTLS 1.3 HTTPS) rowserver.
 pub fn run(config: rowconfig.Config) -> u8 needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
 } fails { RunError } {
     let adv = if !config.advertise_addr.is_empty() { config.advertise_addr.clone() } else { "${config.bind_host}:${config.bind_port}" }
     let eng_cfg = rowstore.Config {
@@ -464,11 +477,17 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
     defer { rowstore.RowStore.close(move store) }
 
     let tls_enabled = !config.tls_cert.is_empty() && !config.tls_key.is_empty()
+    let peer_ca_pem: Vec<u8> = if tls_enabled && !config.peer_ca.is_empty() {
+        load_peer_ca_pem(config.peer_ca)?
+    } else {
+        []
+    }
     let tls_srv_opt: Option<tls.TlsServer> = if tls_enabled {
         .Some(load_tls_server(config.tls_cert, config.tls_key)?)
     } else {
         .None
     }
+    let otel_rt = otel_runtime_from_env()
     defer {
         match move tls_srv_opt {
             .Some(ts) => tls.TlsServer.close(move ts)
@@ -503,13 +522,15 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
 
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128u64)
     let scheme = if tls_enabled { "https" } else { "http" }
-    std.sys.Stdio.eprintln("bloodrow ${rowproto.BLOODROW_VERSION} listening on ${scheme}://${config.bind_host}:${config.bind_port} node=${config.node_name} bloodpact=${config.bloodpact_addrs.len()} b4=${if config.b4_endpoint.is_empty() { "local" } else { config.b4_endpoint }}")
+    let mtls_tag = if !peer_ca_pem.is_empty() { " peer_mtls=1.3" } else { "" }
+    std.sys.Stdio.eprintln("bloodrow ${rowproto.BLOODROW_VERSION} listening on ${scheme}://${config.bind_host}:${config.bind_port} node=${config.node_name} bloodpact=${config.bloodpact_addrs.len()} b4=${if config.b4_endpoint.is_empty() { "local" } else { config.b4_endpoint }}${mtls_tag}")
 
     while true {
         events.clear()
         let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000u64))?; true } catch { std.sys.IoError { .. } => false }
         let now_ns = std.sys.Clock.now()
         let now_ms = now_ns / 1_000_000u64
+        otel_maybe_flush(mut otel_rt, now_ms)
 
         for ci in 0u64..MAX_CONNS {
             if conns[ci].alive {
@@ -583,7 +604,8 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
                     let _ = std.os.into_raw(move cf)
 
                     if !slot_tls_is_plain(slot_tls[si]) {
-                        let (keep_tls, peer_eof) = tls_process_incoming(mut slot_tls[si], mut conns[si].wire_rx, mut conns[si].rx, MAX_REQ_BODY + MAX_HEADER_BYTES, mut conns[si].wire_tx)
+                        let now_wall_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+                        let (keep_tls, peer_eof) = tls_process_incoming(mut slot_tls[si], mut conns[si].wire_rx, mut conns[si].rx, MAX_REQ_BODY + MAX_HEADER_BYTES, mut conns[si].wire_tx, peer_ca_pem, now_ns, now_wall_s)
                         if conns[si].wire_tx.len() > 0u64 && !flush_wire_tx(conns[si].raw_fd, mut conns[si].wire_tx) {
                             close_conn(mut conns, mut slot_tls, mut poll, si)
                             continue
@@ -632,13 +654,20 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
                         let bm_hdr = header_val(hstr, "x-bloodrow-bookmark")
                         let hop_hdr = header_val(hstr, "x-bloodrow-hop")
                         let ctok_hdr = header_val(hstr, "x-bloodrow-cluster-token")
+                        let tp_hdr = header_val(hstr, "traceparent")
 
+                        let (sp_opt, out_tp) = otel_start_http_span(mut otel_rt, method, target, tp_hdr)
+                        let fwd_tp = if !out_tp.is_empty() { out_tp.clone() } else { tp_hdr }
                         let resp = handle_request(
                             mut store,
                             config,
-                            ParsedHttpReq { method: method.clone(), path: target.clone(), auth_hdr, bookmark_hdr: bm_hdr, hop_hdr, cluster_tok_hdr: ctok_hdr },
+                            ParsedHttpReq { method: method.clone(), path: target.clone(), auth_hdr, bookmark_hdr: bm_hdr, hop_hdr, cluster_tok_hdr: ctok_hdr, traceparent_hdr: fwd_tp },
                             req_body,
                         )
+                        if !out_tp.is_empty() {
+                            resp.extra_headers = "${resp.extra_headers}traceparent: ${out_tp}\r\n"
+                        }
+                        otel_finish_http_span(mut otel_rt, move sp_opt, resp.status, now_ms)
                         let sent_ok = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, resp, keep_alive)
                         if !sent_ok || !keep_alive {
                             close_conn(mut conns, mut slot_tls, mut poll, si)

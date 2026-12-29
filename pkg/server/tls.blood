@@ -9,6 +9,7 @@ priv const TLS_MAX_RECORDS_PER_WAKE: u32 = 64u32
 priv linear enum SlotTls {
     Plain
     Handshaking { hs: tls.ServerHandshake, started_ns: u64 }
+    AwaitingMtls { session: tls.Session, nonce_hex: str, auth_buf: std.bytes.Bytes, started_ns: u64 }
     Active { session: tls.Session }
 }
 
@@ -21,6 +22,7 @@ priv fn slot_tls_close(move st: SlotTls, mut wire_tx: std.bytes.Bytes, clean: bo
     match move st {
         .Plain => {}
         .Handshaking { hs, .. } => { let _ = hs.abort() }
+        .AwaitingMtls { session, .. } => { session.abort() }
         .Active { session } => {
             if clean { session.close_notify(mut wire_tx) } else { session.abort() }
         }
@@ -39,8 +41,85 @@ priv fn slot_tls_is_plain(st: SlotTls) -> bool {
 priv fn slot_tls_handshake_expired(st: SlotTls, now_ns: u64) -> bool {
     match st {
         .Handshaking { started_ns, .. } => now_ns >= started_ns && (now_ns - started_ns) >= TLS_HANDSHAKE_TIMEOUT_NS
+        .AwaitingMtls { started_ns, .. } => now_ns >= started_ns && (now_ns - started_ns) >= TLS_HANDSHAKE_TIMEOUT_NS
         _ => false
     }
+}
+
+priv fn load_peer_ca_pem(ca_path: str) -> Vec<u8> needs { std.sys.Fs } fails { RunError } {
+    let ca_pem = try { std.sys.Fs.read(ca_path)? } catch {
+        err => fail RunError { detail: "failed to read peer_ca '${ca_path}': ${err.kind}" }
+    }
+    let chain = try { tls.cfg_chain_pem(ca_pem)? } catch {
+        err => fail RunError { detail: "invalid peer_ca PEM: ${err}" }
+    }
+    if chain.is_empty() { fail RunError { detail: "peer_ca PEM contains no certificates" } }
+    let _ = try { tls.Cert.parse_anchor(chain[0].view_of())? } catch {
+        err => fail RunError { detail: "invalid peer_ca X.509 anchor: ${err}" }
+    }
+    ca_pem
+}
+
+priv fn mtls_span_bytes(src: [u8], sp: std.bytes.Span) -> [u8] {
+    let off = sp.off.to_u64()
+    let len = sp.len.to_u64()
+    if off <= src.len() && len <= src.len() - off { src[off..(off + len)] } else { src[0u64..0u64] }
+}
+
+priv fn mtls_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn mtls_sig_alg_for_pubkey(pk: tls.PublicKey) -> tls.SigAlg {
+    match pk {
+        .Ed25519 { .. } => tls.SigAlg.Ed25519
+        .P256 { .. } => tls.SigAlg.Ecdsa { hash: .Sha256 }
+        .P384 { .. } => tls.SigAlg.Ecdsa { hash: .Sha384 }
+        .Rsa { .. } => tls.SigAlg.RsaPss { hash: .Sha256 }
+    }
+}
+
+priv fn verify_mtls_proof(ca_pem: [u8], leaf_der: [u8], sig: [u8], nonce_hex: str, now_s: i64) -> bool {
+    let ca_res: Result<Vec<Vec<u8>>, tls.ServerConfigError> = try { .Ok(tls.cfg_chain_pem(ca_pem)?) } catch { e => .Err(e) }
+    let .Ok(ca_chain) = ca_res else { return false }
+    if ca_chain.is_empty() { return false }
+    let leaf_res: Result<tls.Cert, tls.CertRejected> = try { .Ok(tls.Cert.parse(leaf_der)?) } catch { e => .Err(e) }
+    let .Ok(leaf) = leaf_res else { return false }
+    if now_s < leaf.not_before || now_s > leaf.not_after { return false }
+
+    let ca_trusted = for ci in 0u64..ca_chain.len() {
+        let ca_der = ca_chain[ci].view_of()
+        let parsed: Result<tls.Cert, tls.CertRejected> = try { .Ok(tls.Cert.parse_anchor(ca_der)?) } catch { e => .Err(e) }
+        let .Ok(ca) = parsed else { continue }
+        if !ca.ca { continue }
+        if !mtls_bytes_eq(mtls_span_bytes(leaf_der, leaf.issuer), mtls_span_bytes(ca_der, ca.subject)) { continue }
+        let ok_chain = try {
+            tls.verify_signature(leaf.sig_alg, ca.key, ca_der, mtls_span_bytes(leaf_der, leaf.tbs), mtls_span_bytes(leaf_der, leaf.signature))?
+            true
+        } catch { tls.BadSignature { .. } => false }
+        if ok_chain { break true }
+    } else {
+        false
+    }
+    if !ca_trusted { return false }
+
+    let transcript = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
+    let proof_alg = mtls_sig_alg_for_pubkey(leaf.key)
+    try {
+        tls.verify_signature(proof_alg, leaf.key, leaf_der, transcript, sig)?
+        true
+    } catch { tls.BadSignature { .. } => false }
+}
+
+priv fn mtls_random_nonce_hex() -> Option<str> needs { std.sys.Random } {
+    let raw_res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(32u64)?) } catch { e => .Err(e) }
+    let .Ok(raw) = raw_res else { return .None }
+    if raw.len() != 32u64 { return .None }
+    .Some(rowproto.to_hex_lower(raw))
 }
 
 priv fn extract_cert_dns_names(leaf_der: [u8]) -> Vec<str> {
@@ -108,7 +187,10 @@ priv fn tls_process_incoming(
     mut plain_rx: std.bytes.Bytes,
     max_plain_rx: u64,
     mut wire_tx: std.bytes.Bytes,
-) -> (bool, bool) {
+    peer_ca_pem: [u8],
+    now_ns: u64,
+    now_wall_s: i64,
+) -> (bool, bool) needs { std.sys.Random } {
     if state is .Handshaking { .. } {
         let taken = std.mem.replace(mut state, SlotTls.Plain)
         match move taken {
@@ -120,8 +202,90 @@ priv fn tls_process_incoming(
                         if wire_rx.len() > TLS_WIRE_RX_CAP { return (false, false) }
                         return (true, false)
                     }
-                    .Ok(.Established { session, .. }) => slot_tls_replace(mut state, SlotTls.Active { session: move session }, mut wire_tx, false)
+                    .Ok(.Established { session, .. }) => {
+                        if !peer_ca_pem.is_empty() {
+                            let .Some(nonce_hex) = mtls_random_nonce_hex() else { session.abort(); return (false, false) }
+                            let chal = std.bytes.of_str("MTLS1 ${nonce_hex}\n")
+                            let sres: Result<(), tls.Error> = try { .Ok(session.seal(chal, mut wire_tx)?) } catch { e => .Err(e) }
+                            if sres is .Err(_) { session.abort(); return (false, false) }
+                            slot_tls_replace(
+                                mut state,
+                                SlotTls.AwaitingMtls { session: move session, nonce_hex, auth_buf: std.bytes.Bytes.new(), started_ns: now_ns },
+                                mut wire_tx,
+                                false,
+                            )
+                        } else {
+                            slot_tls_replace(mut state, SlotTls.Active { session: move session }, mut wire_tx, false)
+                        }
+                    }
                     .Err(_) => return (false, false)
+                }
+            }
+            other => slot_tls_replace(mut state, move other, mut wire_tx, false)
+        }
+    }
+    if state is .AwaitingMtls { .. } {
+        let taken = std.mem.replace(mut state, SlotTls.Plain)
+        match move taken {
+            .AwaitingMtls { session, nonce_hex, auth_buf, started_ns } => {
+                let keep = true
+                let opened_n = 0u32
+                while opened_n < TLS_MAX_RECORDS_PER_WAKE {
+                    if wire_rx.len() == 0u64 { break }
+                    let open_res: Result<tls.Opened, tls.Error> = try { .Ok(session.open(mut wire_rx, mut auth_buf, mut wire_tx)?) } catch { e => .Err(e) }
+                    opened_n = opened_n + 1u32
+                    match open_res {
+                        .Ok(.NeedMore) => break
+                        .Ok(.Data) => {}
+                        .Ok(.Handled) => {}
+                        .Ok(.PeerClosed) => { keep = false; break }
+                        .Err(_) => { keep = false; break }
+                    }
+                    if auth_buf.len() > 65_536u64 { keep = false; break }
+                }
+                if !keep { session.abort(); return (false, false) }
+                let av = auth_buf.view_of()
+                let nl_opt: Option<u64> = for i in 0u64..av.len() {
+                    if av[i] == 10u8 { break .Some(i) }
+                } else { .None }
+                match nl_opt {
+                    .None => {
+                        slot_tls_replace(mut state, SlotTls.AwaitingMtls { session: move session, nonce_hex, auth_buf: move auth_buf, started_ns }, mut wire_tx, false)
+                        return (true, false)
+                    }
+                    .Some(nl) => {
+                        let line = std.text.from_utf8_lossy(av[0u64..nl]).trim()
+                        let parts = line.split(" ")
+                        if parts.len() != 3u64 || parts[0] != "AUTH1" {
+                            session.abort()
+                            return (false, false)
+                        }
+                        let clen = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => { session.abort(); return (false, false) }, std.Overflow { .. } => { session.abort(); return (false, false) } }
+                        let slen = try { std.num.parse_u64(parts[2])? } catch { std.Malformed { .. } => { session.abort(); return (false, false) }, std.Overflow { .. } => { session.abort(); return (false, false) } }
+                        if clen == 0u64 || clen > 16_384u64 || slen == 0u64 || slen > 2_048u64 {
+                            session.abort()
+                            return (false, false)
+                        }
+                        let total_need = nl + 1u64 + clen + slen
+                        if av.len() < total_need {
+                            slot_tls_replace(mut state, SlotTls.AwaitingMtls { session: move session, nonce_hex, auth_buf: move auth_buf, started_ns }, mut wire_tx, false)
+                            return (true, false)
+                        }
+                        if peer_ca_pem.is_empty() { session.abort(); return (false, false) }
+                        let leaf_der = av[(nl + 1u64)..(nl + 1u64 + clen)]
+                        let sig = av[(nl + 1u64 + clen)..total_need]
+                        if !verify_mtls_proof(peer_ca_pem, leaf_der, sig, nonce_hex, now_wall_s) {
+                            session.abort()
+                            return (false, false)
+                        }
+                        let ok_res: Result<(), tls.Error> = try { .Ok(session.seal(std.bytes.of_str("OK\n"), mut wire_tx)?) } catch { e => .Err(e) }
+                        if ok_res is .Err(_) { session.abort(); return (false, false) }
+                        // Forward any pipelined HTTP bytes following AUTH1 payload into plain_rx.
+                        if av.len() > total_need {
+                            plain_rx.push_bytes(av[total_need..av.len()])
+                        }
+                        slot_tls_replace(mut state, SlotTls.Active { session: move session }, mut wire_tx, false)
+                    }
                 }
             }
             other => slot_tls_replace(mut state, move other, mut wire_tx, false)

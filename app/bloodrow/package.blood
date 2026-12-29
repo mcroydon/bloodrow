@@ -2,14 +2,14 @@
 /// and live cluster TUI dashboard (`bloodrow --top`).
 Package {
     name: "bloodrow"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     entry: "bloodrow.main"
     ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "rowproto", caps: [] }
         Dep { name: "rowconfig", caps: [.Fs] }
-        Dep { name: "rowserver", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "rowserver", caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
