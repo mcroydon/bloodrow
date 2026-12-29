@@ -15,15 +15,18 @@
 - [x] Scale-down zero-socket embeddable API + scale-up HRW forwarding, `bloodpact` CAS replication, session bookmarks, and `b4` snapshot hydration & PITR
 - [x] HTTP/1.1 Keep-Alive + native pure-Blood TLS 1.3 server (`rowserver`), `.toml`/`.yml`/`.json` config (`rowconfig`), CLI, and `bloodrow --top` TUI
 
-## Next Priorities (Backlog)
+## v0.3.0 – v0.3.1 (Shipped — Current)
+- [x] **Pure-Blood Peer mTLS 1.3 (`v0.3.0`):** TLS 1.3 + `MTLS1`/`AUTH1` CA-verified mutual X.509 authentication across `bloodrow` TLS listeners and HRW write-forwarding hops (`--peer-ca`/`--peer-cert`/`--peer-key`/`--peer-sni`), verified by 2-node live probe (`tools/conformance/mtls_otel_probe.py`).
+- [x] **OpenTelemetry Observability (`v0.3.0`):** Pure-Blood `pkg/otel` W3C `traceparent` echo/propagation and OTLP/HTTP JSON export (`db.system=sqlite`).
+- [x] **Opt-In Cloudflare D1 v4 REST Compatibility Layer (`v0.3.1`):** `--d1-compat` / `d1_compat = true` mounting `/client/v4/accounts/:acct/d1/database[/:db[/(query|raw|batch)]]` with shared `pkg/proto/d1.blood` codecs, verified by `tools/conformance/d1_compat_probe.py` and embedded in `bloodmist v0.5.4`.
+- [x] **Direct Wasm/MicroVM SQL Binding (`petard v0.3.3` + `bloodmist v0.5.1+`):** Zero-socket `sql_query` / `petard_sql_query` hypercalls inside `bloodmist` workers.
 
-### 1. Storage & Replication Enhancements
-- [ ] **Page-Level WAL Frame Streaming:** Replicate SQLite WAL frames directly (in addition to logical SQL batches) to handle nondeterministic SQL functions (`RANDOM()`, `CURRENT_TIMESTAMP`) identically across replicas.
-- [ ] **Background Continuous Archiving & Compaction:** Asynchronous `b4` snapshot uploads and automatic `bloodpact` op-log truncation past durable checkpoints.
+## Next Priorities (v0.3.x Backlog)
+
+### 1. Storage & Replication Durability
+- [ ] **Page-Level WAL Frame Streaming:** Replicate SQLite WAL frames directly (in addition to logical SQL batches) to guarantee identical replica state for nondeterministic SQL (`RANDOM()`, `CURRENT_TIMESTAMP`, `datetime('now')`).
+- [ ] **Background Continuous Archiving & Op-Log Compaction:** Asynchronous `b4` snapshot uploads and automatic `bloodpact` op-log truncation past durable checkpoints.
 - [ ] **Per-Tenant Disk & Query Quotas:** Configurable `PRAGMA max_page_count` and wall-clock query execution timeouts per database.
 
-### 2. Ecosystem & Observability
+### 2. Performance
 - [ ] **Prepared Statement LRU Cache:** Cache compiled `bsqlite.Statement` objects per pooled handle for repeated parameterized OLTP queries.
-- [ ] **Peer-to-Peer mTLS:** Native pure-Blood TLS 1.3 mutual authentication between `bloodrow`, `bloodpact`, and `b4` nodes.
-- [ ] **OpenTelemetry Observability:** OTLP traces and metrics for query latency, pool hit ratio, replication lag, and `b4` snapshot durability.
-- [ ] **Direct Wasm/MicroVM SQL Binding (`bloodmist` / `petard`):** Expose zero-socket host functions so Blood/Wasm/Lua workers running in `bloodmist` can execute parameterized `bloodrow` queries without HTTP serialization.
