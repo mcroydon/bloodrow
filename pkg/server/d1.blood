@@ -21,6 +21,8 @@ priv fn map_d1_engine_err(e: rowstore.Error) -> HttpResponse {
         .BookmarkNotReached => d1_err_resp("503 Service Unavailable", 7503u32, "Replica has not reached the requested session bookmark.")
         .ReplicationConflict => d1_err_resp("409 Conflict", 7409u32, "Write fencing conflict in bloodpact; retry on primary.")
         .SnapshotNotFound => d1_err_resp("404 Not Found", 7404u32, "Snapshot not found.")
+        .QuotaExceeded => d1_err_resp("413 Payload Too Large", 7413u32, "Database disk quota exceeded.")
+        .QueryTimeout => d1_err_resp("504 Gateway Timeout", 7504u32, "Query execution exceeded timeout quota.")
         .IoError => d1_err_resp("500 Internal Server Error", 7500u32, "Storage I/O error.")
     }
 }
@@ -33,6 +35,7 @@ priv fn map_d1_proto_err(err: rowproto.Error) -> HttpResponse {
         .InvalidBookmark => d1_err_resp("400 Bad Request", 7400u32, "Invalid session bookmark.")
         .TooManyParams => d1_err_resp("400 Bad Request", 7400u32, "Too many bound SQL parameters.")
         .TooManyStatements => d1_err_resp("400 Bad Request", 7400u32, "Too many SQL statements in batch.")
+        .CorruptWalFrame => d1_err_resp("500 Internal Server Error", 7500u32, "Corrupt physical WAL page frame.")
     }
 }
 

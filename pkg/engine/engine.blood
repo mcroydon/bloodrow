@@ -18,6 +18,8 @@ pub enum Error {
     BookmarkNotReached
     ReplicationConflict
     SnapshotNotFound
+    QuotaExceeded
+    QueryTimeout
     IoError
 }
 
@@ -34,6 +36,9 @@ pub struct Config {
     pub b4_access_key: str
     pub b4_secret_key: str
     pub snapshot_interval_ops: u64
+    pub max_db_bytes: u64 = 0u64
+    pub query_timeout_ms: u64 = 0u64
+    pub wal_frame_replication: bool = false
 }
 
 pub fn Config.local(data_dir: str) -> Config {
@@ -50,6 +55,9 @@ pub fn Config.local(data_dir: str) -> Config {
         b4_access_key: "b4admin",
         b4_secret_key: "b4secret",
         snapshot_interval_ops: 0u64,
+        max_db_bytes: 0u64,
+        query_timeout_ms: 0u64,
+        wal_frame_replication: false,
     }
 }
 
@@ -77,6 +85,8 @@ pub struct Stats {
     pub writes_total: u64
     pub snapshots_total: u64
     pub replications_total: u64
+    pub wal_frames_replicated: u64
+    pub compacted_ops_total: u64
     pub b4_uploads_total: u64
     pub cluster_nodes: u64
     pub bloodpact_nodes: u64
@@ -87,6 +97,7 @@ pub struct Stats {
 priv struct DbEntry {
     name: str
     seq: u64
+    compacted_seq: u64
     created_epoch_s: i64
     snapshots: Vec<SnapshotInfo>
 }
@@ -119,6 +130,8 @@ pub linear struct RowStore {
     pub writes_total: u64
     pub snapshots_total: u64
     pub replications_total: u64
+    pub wal_frames_replicated: u64
+    pub compacted_ops_total: u64
     pub b4_uploads_total: u64
     pub pool_hits: u64
     pub pool_misses: u64
@@ -157,6 +170,8 @@ pub fn RowStore.open(config: Config) -> RowStore needs { std.sys.Fs, std.sys.Ran
         writes_total: 0u64,
         snapshots_total: 0u64,
         replications_total: 0u64,
+        wal_frames_replicated: 0u64,
+        compacted_ops_total: 0u64,
         b4_uploads_total: 0u64,
         pool_hits: 0u64,
         pool_misses: 0u64,
@@ -184,6 +199,8 @@ pub fn RowStore.stats(this: RowStore) -> Stats {
         writes_total: this.writes_total,
         snapshots_total: this.snapshots_total,
         replications_total: this.replications_total,
+        wal_frames_replicated: this.wal_frames_replicated,
+        compacted_ops_total: this.compacted_ops_total,
         b4_uploads_total: this.b4_uploads_total,
         cluster_nodes: this.config.cluster_nodes.len(),
         bloodpact_nodes: this.config.bloodpact_addrs.len(),
@@ -258,6 +275,10 @@ priv fn RowStore.take_handle(mut this: RowStore, db_name: str) -> bsqlite.Databa
     }
     let _p1: Option<bsqlite.Error> = try { let _ = db.exec("PRAGMA journal_mode = WAL")?; .None } catch { e => .Some(e) }
     let _p2: Option<bsqlite.Error> = try { let _ = db.exec("PRAGMA synchronous = NORMAL")?; .None } catch { e => .Some(e) }
+    if this.config.max_db_bytes > 0u64 {
+        let max_pg = if this.config.max_db_bytes < 16384u64 { 4u64 } else { this.config.max_db_bytes / 4096u64 }
+        let _p3: Option<bsqlite.Error> = try { let _ = db.exec("PRAGMA max_page_count = ${max_pg}")?; .None } catch { e => .Some(e) }
+    }
     this.pool_misses = this.pool_misses + 1u64
     move db
 }
@@ -311,7 +332,7 @@ pub fn RowStore.create_db(mut this: RowStore, name: str) -> DbInfo needs { std.s
     if init_err.is_some() { fail Error.SqlError }
 
     let now_s = now_epoch_s()
-    this.dbs.push(DbEntry { name: name.clone(), seq: 0u64, created_epoch_s: now_s, snapshots: [] })
+    this.dbs.push(DbEntry { name: name.clone(), seq: 0u64, compacted_seq: 0u64, created_epoch_s: now_s, snapshots: [] })
     this.save_catalog()
     this.db_info(name)?
 }
@@ -404,7 +425,7 @@ pub fn RowStore.query(
         if !this.config.bloodpact_addrs.is_empty() {
             let _ = try { this.create_db(db_name)?; true } catch {
                 Error.DbAlreadyExists => true
-                Error.InvalidDbName | Error.ReadOnlyReplica | Error.SqlError | Error.IoError | Error.DbNotFound | Error.BlockedSql | Error.BookmarkNotReached | Error.ReplicationConflict | Error.SnapshotNotFound | Error.InvalidSnapshotId => false
+                Error.InvalidDbName | Error.ReadOnlyReplica | Error.SqlError | Error.IoError | Error.DbNotFound | Error.BlockedSql | Error.BookmarkNotReached | Error.ReplicationConflict | Error.SnapshotNotFound | Error.InvalidSnapshotId | Error.QuotaExceeded | Error.QueryTimeout => false
             }
         } else {
             fail Error.DbNotFound
@@ -434,6 +455,9 @@ pub fn RowStore.query(
             .Err(_) => fail Error.SqlError
         }
         let dt_us = (std.sys.Clock.now() - t0) / 1_000u64
+        if this.config.query_timeout_ms > 0u64 && (dt_us / 1_000u64) > this.config.query_timeout_ms {
+            fail Error.QueryTimeout
+        }
         this.queries_total = this.queries_total + 1u64
         let cols: Vec<str> = Vec.with_capacity(rs.columns.len())
         for c in 0u64..rs.columns.len() { cols.push(rs.columns[c].name.clone()) }
@@ -461,14 +485,25 @@ pub fn RowStore.query(
         }
     }
 
+    // Pre-write per-tenant disk quota enforcement.
+    if this.config.max_db_bytes > 0u64 {
+        let cur_disk = db_total_disk_bytes(this.db_file_path(db_name))
+        let est_add = estimate_params_bytes(req.params) + std.bytes.of_str(req.sql).len()
+        if cur_disk + est_add > this.config.max_db_bytes {
+            fail Error.QuotaExceeded
+        }
+    }
+
     // Write path: in distributed mode, ensure we are caught up with `bloodpact`, then run
-    // TWO-PHASE FENCED COMMIT: BEGIN IMMEDIATE -> SQL exec -> bloodpact CAS -> COMMIT (or ROLLBACK)!
+    // TWO-PHASE FENCED COMMIT (or physical `BLRF` page-diff WAL-frame replication when
+    // `--wal-frames` is set OR the SQL contains nondeterministic functions like `RANDOM()`!).
     let distributed = !this.config.bloodpact_addrs.is_empty()
     if distributed {
         this.sync_from_bloodpact(db_name)?
     }
 
-    let op_json = if distributed { rowproto.encode_batch_request_json([req.clone()]) } else { "" }
+    let use_wal_frames = distributed && (this.config.wal_frame_replication || rowproto.is_nondeterministic_sql(req.sql))
+    let op_json = if distributed && !use_wal_frames { rowproto.encode_batch_request_json([req.clone()]) } else { "" }
     let attempts = if distributed { 2u64 } else { 1u64 }
     let attempt = 0u64
     let final_changes = 0i64
@@ -478,6 +513,71 @@ pub fn RowStore.query(
     while attempt < attempts {
         attempt = attempt + 1u64
         let cur_seq = this.dbs[di].seq
+
+        if use_wal_frames {
+            // Physical page-diff replication: checkpoint before -> apply + commit -> checkpoint after -> diff pages!
+            this.evict_handle(db_name)
+            let before_bytes: Vec<u8> = try { std.sys.Fs.read(this.db_file_path(db_name))? } catch { std.sys.IoError { .. } => [] }
+            let next_s = cur_seq + 1u64
+            let db = this.take_handle(db_name)?
+            let wf_res: Result<(i64, i64), bsqlite.Error> = try {
+                let _ = db.exec("BEGIN IMMEDIATE")?
+                let ch = if owned_params.is_empty() {
+                    let out = db.exec(req.sql)?
+                    out.changes
+                } else {
+                    db.exec_params(req.sql, owned_params)?
+                }
+                let lid = db.last_insert_rowid()
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
+                let _ = db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(next_s.to_i64())])?
+                let _ = db.exec("COMMIT")?
+                .Ok((ch, lid))
+            } catch {
+                e => {
+                    let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+                    .Err(e)
+                }
+            }
+            this.put_handle(db_name, move db)
+            let (ch, lid) = match wf_res {
+                .Ok(pair) => pair
+                .Err(_) => {
+                    if this.config.max_db_bytes > 0u64 && db_total_disk_bytes(this.db_file_path(db_name)) >= this.config.max_db_bytes {
+                        fail Error.QuotaExceeded
+                    }
+                    fail Error.SqlError
+                }
+            }
+
+            this.evict_handle(db_name)
+            let after_bytes = try { std.sys.Fs.read(this.db_file_path(db_name))? } catch { std.sys.IoError { .. } => fail Error.IoError }
+            if this.config.max_db_bytes > 0u64 && after_bytes.len() > this.config.max_db_bytes {
+                this.restore_raw_db_bytes(db_name, before_bytes)
+                fail Error.QuotaExceeded
+            }
+            let diff_bytes = rowproto.encode_page_diff(before_bytes, after_bytes, 4096u32)
+            let wf_env = rowproto.encode_wal_frames_envelope(next_s, diff_bytes, rowproto.blake3_128_hex(after_bytes))
+            match bp_append_replicated_op(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, cur_seq, wf_env) {
+                .Some(ns) => {
+                    this.replications_total = this.replications_total + 1u64
+                    this.wal_frames_replicated = this.wal_frames_replicated + 1u64
+                    final_changes = ch
+                    final_last_id = lid
+                    final_seq = ns
+                    break
+                }
+                .None => {
+                    this.restore_raw_db_bytes(db_name, before_bytes)
+                    if attempt < attempts {
+                        this.sync_from_bloodpact(db_name)?
+                        continue
+                    }
+                    fail Error.ReplicationConflict
+                }
+            }
+        }
+
         let db = this.take_handle(db_name)?
 
         // Phase 1: Execute SQL inside BEGIN IMMEDIATE (validates constraints without committing yet).
@@ -502,6 +602,9 @@ pub fn RowStore.query(
             .Ok(pair) => pair
             .Err(_) => {
                 this.put_handle(db_name, move db)
+                if this.config.max_db_bytes > 0u64 && db_total_disk_bytes(this.db_file_path(db_name)) >= this.config.max_db_bytes {
+                    fail Error.QuotaExceeded
+                }
                 fail Error.SqlError
             }
         }
@@ -546,12 +649,16 @@ pub fn RowStore.query(
         }
     }
 
+    let dt_us = (std.sys.Clock.now() - t0) / 1_000u64
+    if this.config.query_timeout_ms > 0u64 && (dt_us / 1_000u64) > this.config.query_timeout_ms {
+        fail Error.QueryTimeout
+    }
+
     this.dbs[di].seq = final_seq
     this.queries_total = this.queries_total + 1u64
     this.writes_total = this.writes_total + 1u64
     this.maybe_auto_snapshot(db_name, final_seq)
 
-    let dt_us = (std.sys.Clock.now() - t0) / 1_000u64
     rowproto.QueryResult {
         columns: [],
         rows: [],
@@ -578,10 +685,16 @@ pub fn RowStore.batch(
     if stmts.len() > rowproto.MAX_BATCH_STMTS { fail Error.BlockedSql }
 
     let has_write = false
+    let has_nondet = false
+    let est_batch_bytes = 0u64
     for i in 0u64..stmts.len() {
         let k = rowproto.classify_sql(stmts[i].sql)
         if k == .Blocked { fail Error.BlockedSql }
-        if k == .Write { has_write = true }
+        if k == .Write {
+            has_write = true
+            est_batch_bytes = est_batch_bytes + estimate_params_bytes(stmts[i].params) + std.bytes.of_str(stmts[i].sql).len()
+            if rowproto.is_nondeterministic_sql(stmts[i].sql) { has_nondet = true }
+        }
     }
     if has_write && this.config.readonly_replica { fail Error.ReadOnlyReplica }
 
@@ -589,35 +702,53 @@ pub fn RowStore.batch(
         if !this.config.bloodpact_addrs.is_empty() {
             let _ = try { this.create_db(db_name)?; true } catch {
                 Error.DbAlreadyExists => true
-                Error.InvalidDbName | Error.ReadOnlyReplica | Error.SqlError | Error.IoError | Error.DbNotFound | Error.BlockedSql | Error.BookmarkNotReached | Error.ReplicationConflict | Error.SnapshotNotFound | Error.InvalidSnapshotId => false
+                Error.InvalidDbName | Error.ReadOnlyReplica | Error.SqlError | Error.IoError | Error.DbNotFound | Error.BlockedSql | Error.BookmarkNotReached | Error.ReplicationConflict | Error.SnapshotNotFound | Error.InvalidSnapshotId | Error.QuotaExceeded | Error.QueryTimeout => false
             }
         } else {
             fail Error.DbNotFound
         }
     }
     let .Some(di) = this.find_db(db_name) else { fail Error.DbNotFound }
+    if has_write && this.config.max_db_bytes > 0u64 {
+        if db_total_disk_bytes(this.db_file_path(db_name)) + est_batch_bytes > this.config.max_db_bytes {
+            fail Error.QuotaExceeded
+        }
+    }
 
     let distributed = has_write && !this.config.bloodpact_addrs.is_empty()
     if distributed {
         this.sync_from_bloodpact(db_name)?
     }
 
-    let op_json = if distributed { rowproto.encode_batch_request_json(stmts) } else { "" }
+    let use_wal_frames = distributed && (this.config.wal_frame_replication || has_nondet)
+    let op_json = if distributed && !use_wal_frames { rowproto.encode_batch_request_json(stmts) } else { "" }
     let attempts = if distributed { 2u64 } else { 1u64 }
     let attempt = 0u64
     let final_results: Vec<rowproto.QueryResult> = []
     let final_seq = this.dbs[di].seq
+    let batch_t0 = std.sys.Clock.now()
 
     while attempt < attempts {
         attempt = attempt + 1u64
         let cur_seq = this.dbs[di].seq
+        let before_bytes: Vec<u8> = if use_wal_frames {
+            this.evict_handle(db_name)
+            try { std.sys.Fs.read(this.db_file_path(db_name))? } catch { std.sys.IoError { .. } => [] }
+        } else {
+            []
+        }
         let db = this.take_handle(db_name)?
         let results: Vec<rowproto.QueryResult> = Vec.with_capacity(stmts.len())
         let node_nm = this.config.node_name.clone()
+        let timed_out = false
 
         let ok = try {
             if has_write { let _ = db.exec("BEGIN IMMEDIATE")? }
             for i in 0u64..stmts.len() {
+                if this.config.query_timeout_ms > 0u64 && ((std.sys.Clock.now() - batch_t0) / 1_000_000u64) > this.config.query_timeout_ms {
+                    timed_out = true
+                    break
+                }
                 let t0 = std.sys.Clock.now()
                 let s = stmts[i]
                 let kind = rowproto.classify_sql(s.sql)
@@ -662,8 +793,21 @@ pub fn RowStore.batch(
                     })
                 }
             }
-            if has_write && !distributed { let _ = db.exec("COMMIT")? }
-            true
+            if timed_out {
+                if has_write {
+                    let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+                }
+                false
+            } else if use_wal_frames {
+                let next_s = cur_seq + 1u64
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
+                let _ = db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(next_s.to_i64())])?
+                let _ = db.exec("COMMIT")?
+                true
+            } else {
+                if has_write && !distributed { let _ = db.exec("COMMIT")? }
+                true
+            }
         } catch {
             _ => {
                 if has_write {
@@ -672,12 +816,46 @@ pub fn RowStore.batch(
                 false
             }
         }
+        if timed_out {
+            this.put_handle(db_name, move db)
+            fail Error.QueryTimeout
+        }
         if !ok {
             this.put_handle(db_name, move db)
+            if has_write && this.config.max_db_bytes > 0u64 && db_total_disk_bytes(this.db_file_path(db_name)) >= this.config.max_db_bytes {
+                fail Error.QuotaExceeded
+            }
             fail Error.SqlError
         }
 
-        if distributed {
+        if use_wal_frames {
+            this.put_handle(db_name, move db)
+            this.evict_handle(db_name)
+            let after_bytes = try { std.sys.Fs.read(this.db_file_path(db_name))? } catch { std.sys.IoError { .. } => fail Error.IoError }
+            if this.config.max_db_bytes > 0u64 && after_bytes.len() > this.config.max_db_bytes {
+                this.restore_raw_db_bytes(db_name, before_bytes)
+                fail Error.QuotaExceeded
+            }
+            let diff_bytes = rowproto.encode_page_diff(before_bytes, after_bytes, 4096u32)
+            let wf_env = rowproto.encode_wal_frames_envelope(cur_seq + 1u64, diff_bytes, rowproto.blake3_128_hex(after_bytes))
+            match bp_append_replicated_op(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, cur_seq, wf_env) {
+                .Some(ns) => {
+                    this.replications_total = this.replications_total + 1u64
+                    this.wal_frames_replicated = this.wal_frames_replicated + 1u64
+                    final_seq = ns
+                    final_results = results
+                    break
+                }
+                .None => {
+                    this.restore_raw_db_bytes(db_name, before_bytes)
+                    if attempt < attempts {
+                        this.sync_from_bloodpact(db_name)?
+                        continue
+                    }
+                    fail Error.ReplicationConflict
+                }
+            }
+        } else if distributed {
             match bp_append_replicated_op(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, cur_seq, op_json) {
                 .Some(ns) => {
                     let c_err: Option<bsqlite.Error> = try {
@@ -780,6 +958,16 @@ pub fn RowStore.create_snapshot(
         if up {
             this.b4_uploads_total = this.b4_uploads_total + 1u64
             bp_record_latest_snapshot(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, sid, seq)
+            // Compact superseded `bloodpact` op-log entries `compacted_seq + 1 ..= seq` now safely durable in `b4`!
+            if !this.config.bloodpact_addrs.is_empty() && seq > this.dbs[di].compacted_seq {
+                let start_s = this.dbs[di].compacted_seq + 1u64
+                for s in start_s..(seq + 1u64) {
+                    if bp_delete_log_entry(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, s) {
+                        this.compacted_ops_total = this.compacted_ops_total + 1u64
+                    }
+                }
+                this.dbs[di].compacted_seq = seq
+            }
         }
         up
     } else {
@@ -890,8 +1078,24 @@ pub fn RowStore.catchup_db_to(
         let .Some(op_json) = bp_get_log_entry(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, next_s) else {
             fail Error.BookmarkNotReached
         }
-        let stmts = try { rowproto.parse_batch_request_json(std.bytes.of_str(op_json))? } catch { _ => fail Error.SqlError }
-        this.apply_replicated_local(db_name, stmts, next_s)?
+        match rowproto.parse_wal_frames_envelope(op_json) {
+            .Some((frame_bytes, expected_b3)) => {
+                this.evict_handle(db_name)
+                let base_bytes: Vec<u8> = try { std.sys.Fs.read(this.db_file_path(db_name))? } catch { std.sys.IoError { .. } => [] }
+                let patched = try { rowproto.apply_page_diff(base_bytes, frame_bytes)? } catch { _ => fail Error.IoError }
+                if !expected_b3.is_empty() && rowproto.blake3_128_hex(patched) != expected_b3 {
+                    fail Error.IoError
+                }
+                let _ = try { std.sys.Fs.remove("${this.db_file_path(db_name)}-wal")?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Fs.remove("${this.db_file_path(db_name)}-shm")?; true } catch { std.sys.IoError { .. } => false }
+                try { std.sys.Fs.write_durable(this.db_file_path(db_name), patched, .Ordered)? } catch { std.sys.IoError { .. } => fail Error.IoError }
+                this.wal_frames_replicated = this.wal_frames_replicated + 1u64
+            }
+            .None => {
+                let stmts = try { rowproto.parse_batch_request_json(std.bytes.of_str(op_json))? } catch { _ => fail Error.SqlError }
+                this.apply_replicated_local(db_name, stmts, next_s)?
+            }
+        }
         cur = next_s
         this.dbs[di].seq = cur
         this.replications_total = this.replications_total + 1u64
@@ -938,9 +1142,37 @@ priv fn RowStore.b4_target(this: RowStore) -> B4Target {
 priv fn RowStore.maybe_auto_snapshot(mut this: RowStore, db_name: str, seq: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
     if this.config.snapshot_interval_ops > 0u64 && seq > 0u64 && (seq % this.config.snapshot_interval_ops) == 0u64 {
         let _ = try { let _ = this.create_snapshot(db_name, "")?; true } catch {
-            Error.IoError | Error.DbNotFound | Error.InvalidDbName | Error.InvalidSnapshotId | Error.DbAlreadyExists | Error.BlockedSql | Error.ReadOnlyReplica | Error.SqlError | Error.BookmarkNotReached | Error.ReplicationConflict | Error.SnapshotNotFound => false
+            Error.IoError | Error.DbNotFound | Error.InvalidDbName | Error.InvalidSnapshotId | Error.DbAlreadyExists | Error.BlockedSql | Error.ReadOnlyReplica | Error.SqlError | Error.BookmarkNotReached | Error.ReplicationConflict | Error.SnapshotNotFound | Error.QuotaExceeded | Error.QueryTimeout => false
         }
     }
+}
+
+priv fn RowStore.restore_raw_db_bytes(mut this: RowStore, db_name: str, raw: [u8]) needs { std.sys.Fs } {
+    this.evict_handle(db_name)
+    let path = this.db_file_path(db_name)
+    let _ = try { std.sys.Fs.remove("${path}-wal")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove("${path}-shm")?; true } catch { std.sys.IoError { .. } => false }
+    if !raw.is_empty() {
+        let _ = try { std.sys.Fs.write_durable(path, raw, .Ordered)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn estimate_params_bytes(ps: Vec<rowproto.SqlVal>) -> u64 {
+    let total = 0u64
+    for i in 0u64..ps.len() {
+        match ps[i] {
+            .Null => total = total + 1u64
+            .Int(_) => total = total + 8u64
+            .Real(_) => total = total + 8u64
+            .Text(s) => total = total + std.bytes.of_str(s).len()
+            .Blob(b) => total = total + b.len()
+        }
+    }
+    total
+}
+
+priv fn db_total_disk_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    file_size_bytes(path) + file_size_bytes("${path}-wal")
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,7 +1310,7 @@ priv fn RowStore.load_catalog(mut this: RowStore) needs { std.sys.Fs } {
                             // Recover authoritative crash-safe `seq` stored atomically inside the `.sqlite` file!
                             let disk_seq = read_sqlite_meta_seq("${this.config.data_dir}/dbs/${name}.sqlite", this.sip_key)
                             let eff_seq = if disk_seq > seq { disk_seq } else { seq }
-                            this.dbs.push(DbEntry { name, seq: eff_seq, created_epoch_s: created, snapshots: snaps })
+                            this.dbs.push(DbEntry { name, seq: eff_seq, compacted_seq: 0u64, created_epoch_s: created, snapshots: snaps })
                         }
                     }
                 }

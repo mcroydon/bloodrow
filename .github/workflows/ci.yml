@@ -59,5 +59,8 @@ jobs:
       - name: Run Cloudflare D1 v4 REST compatibility probe
         run: python3 tools/conformance/d1_compat_probe.py ./target/bloodrow
 
+      - name: Run v0.3.2 WAL-frame replication, op-log compaction & per-tenant quota probe
+        run: python3 tools/conformance/wal_quota_probe.py ./target/bloodrow
+
       - name: Run HTTP/1.1 Keep-Alive latency & throughput benchmark
         run: python3 tools/bench/bloodrow_bench.py

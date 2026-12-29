@@ -42,6 +42,9 @@ pub struct Config {
     pub b4_access_key: str
     pub b4_secret_key: str
     pub snapshot_interval_ops: u64
+    pub max_db_bytes: u64 = 0u64
+    pub query_timeout_ms: u64 = 0u64
+    pub wal_frame_replication: bool = false
     pub tokens: Vec<ApiToken>
 }
 
@@ -69,6 +72,9 @@ pub fn Config.default() -> Config {
         b4_access_key: "b4admin",
         b4_secret_key: "b4secret",
         snapshot_interval_ops: 0u64,
+        max_db_bytes: 0u64,
+        query_timeout_ms: 0u64,
+        wal_frame_replication: false,
         tokens: [],
     }
 }
@@ -171,6 +177,12 @@ priv fn apply_int_kv(mut cfg: Config, key: str, v: i64) fails { Error } {
     } else if key == "snapshot_interval_ops" {
         if v < 0i64 { fail Error { detail: "invalid snapshot_interval_ops ${v}" } }
         cfg.snapshot_interval_ops = v.to_u64()
+    } else if key == "max_db_bytes" {
+        if v < 0i64 { fail Error { detail: "invalid max_db_bytes ${v}" } }
+        cfg.max_db_bytes = v.to_u64()
+    } else if key == "query_timeout_ms" {
+        if v < 0i64 { fail Error { detail: "invalid query_timeout_ms ${v}" } }
+        cfg.query_timeout_ms = v.to_u64()
     } else {
         fail Error { detail: "unknown integer config key '${key}'" }
     }
@@ -179,6 +191,7 @@ priv fn apply_int_kv(mut cfg: Config, key: str, v: i64) fails { Error } {
 priv fn apply_bool_kv(mut cfg: Config, key: str, v: bool) fails { Error } {
     if key == "readonly_replica" || key == "readonly" { cfg.readonly_replica = v }
     else if key == "d1_compat" { cfg.d1_compat = v }
+    else if key == "wal_frame_replication" || key == "wal_frames" { cfg.wal_frame_replication = v }
     else { fail Error { detail: "unknown boolean config key '${key}'" } }
 }
 
@@ -274,13 +287,13 @@ priv fn apply_yaml_mapping(mut cfg: Config, doc: yaml.Doc, node: yaml.NodeId) fa
             if doc.as_str(nid) is .Some(sv) { apply_str_kv(mut cfg, k, sv)? }
         }
     }
-    let ikeys: [str; 3] = ["port", "bind_port", "snapshot_interval_ops"]
+    let ikeys: [str; 5] = ["port", "bind_port", "snapshot_interval_ops", "max_db_bytes", "query_timeout_ms"]
     for k in ikeys {
         if doc.get(node, k) is .Some(nid) {
             if doc.as_i64(nid) is .Some(iv) { apply_int_kv(mut cfg, k, iv)? }
         }
     }
-    let bkeys: [str; 3] = ["readonly_replica", "readonly", "d1_compat"]
+    let bkeys: [str; 5] = ["readonly_replica", "readonly", "d1_compat", "wal_frame_replication", "wal_frames"]
     for k in bkeys {
         if doc.get(node, k) is .Some(nid) {
             if doc.as_bool(nid) is .Some(bv) { apply_bool_kv(mut cfg, k, bv)? }

@@ -2,6 +2,18 @@
 
 All notable changes to `bloodrow` are documented here.
 
+## [0.3.2] - 2026-12-29
+
+### Added
+- **Page-Level SQLite WAL-Frame / Page-Diff Physical Replication (`pkg/proto/wal_frames.blood`, `pkg/engine`):**
+  - Pure sans-I/O `BLRF` binary page-diff codec with BLAKE3-128 full-database integrity verification and nondeterministic SQL detector (`RANDOM()`, `RANDOMBLOB()`, `CURRENT_TIMESTAMP`, `DATETIME()`, `STRFTIME()`, `UNIXEPOCH()`, etc.).
+  - Automatically upgrades nondeterministic writes (or all writes when `--wal-frames` / `wal_frame_replication = true` is set) to physical SQLite page-diff frames in `bloodpact`, guaranteeing bit-for-bit identical replica convergence.
+- **Automatic `bloodpact` Op-Log Compaction (`pkg/engine`, `pkg/engine/sync.blood`):**
+  - Once a snapshot is durably uploaded to `b4` and recorded in `bloodpact`, superseded `br_log_<db>_<seq>` entries are automatically deleted via `DELETE /v1/kv/...`, exposing `compacted_ops_total` and `wal_frames_replicated` in `/_bloodrow/stats`.
+- **Per-Tenant Disk & Query Quotas (`--max-db-bytes`, `--query-timeout-ms`, `--snapshot-interval`):**
+  - Enforces `PRAGMA max_page_count` plus pre-write/post-write disk byte limits (`413 Payload Too Large` / `quota_exceeded`) and wall-clock query execution deadlines (`504 Gateway Timeout` / `query_timeout`) across both native REST and Cloudflare D1 v4 routes.
+- **CI Probe (`tools/conformance/wal_quota_probe.py`):** Verifies disk quota enforcement (`413`), physical WAL-frame replication on nondeterministic `RANDOM()` / `CURRENT_TIMESTAMP` writes across 2 `bloodrow` nodes + `bloodpact` (bit-identical values), and `b4`-backed `bloodpact` op-log compaction (`br_log_*` keys reclaimed).
+
 ## [0.3.1] - 2026-12-29
 
 ### Added

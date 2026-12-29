@@ -36,6 +36,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("  bloodrow server   [--config bloodrow.{toml,yml,json}] [--listen 127.0.0.1:8200] [--data ./dbs]")
     out_ln("                    [--name br0] [--nodes h1:p1,...] [--bloodpact bp1:p1,...] [--b4 127.0.0.1:9000]")
     out_ln("                    [--b4-bucket bloodrow-snapshots] [--tls-cert cert.pem --tls-key key.pem] [--readonly] [--d1-compat]")
+    out_ln("                    [--max-db-bytes N] [--query-timeout-ms MS] [--wal-frames] [--snapshot-interval N]")
     out_ln("                    [--peer-ca ca.pem --peer-cert node.pem --peer-key node.key [--peer-sni host]]")
     out_ln("  bloodrow db       <create|list|drop|info> [name] [--endpoint 127.0.0.1:8200] [--token TOK]")
     out_ln("  bloodrow query    <db> <sql> [--endpoint 127.0.0.1:8200] [--token TOK]")
@@ -142,6 +143,17 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             else if a == "--token" && i + 1u64 < args.len() { cfg.tokens.push(rowconfig.ApiToken { token: args[i + 1u64].clone(), readonly: false, databases: [] }); i = i + 2u64 }
             else if a == "--readonly" { cfg.readonly_replica = true; i = i + 1u64 }
             else if a == "--d1-compat" { cfg.d1_compat = true; i = i + 1u64 }
+            else if a == "--wal-frames" { cfg.wal_frame_replication = true; i = i + 1u64 }
+            else if a == "--max-db-bytes" && i + 1u64 < args.len() {
+                cfg.max_db_bytes = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                i = i + 2u64
+            } else if a == "--query-timeout-ms" && i + 1u64 < args.len() {
+                cfg.query_timeout_ms = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                i = i + 2u64
+            } else if a == "--snapshot-interval" && i + 1u64 < args.len() {
+                cfg.snapshot_interval_ops = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                i = i + 2u64
+            }
             else { i = i + 1u64 }
         }
         return try { rowserver.run(cfg)? } catch {

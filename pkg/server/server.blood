@@ -60,6 +60,8 @@ priv fn map_engine_err(e: rowstore.Error) -> HttpResponse {
         .BookmarkNotReached => err_resp("503 Service Unavailable", "bookmark_not_reached", "Replica has not reached the requested session bookmark.")
         .ReplicationConflict => err_resp("409 Conflict", "replication_conflict", "Write fencing conflict in bloodpact; retry on primary.")
         .SnapshotNotFound => err_resp("404 Not Found", "snapshot_not_found", "Snapshot not found.")
+        .QuotaExceeded => err_resp("413 Payload Too Large", "quota_exceeded", "Database disk quota exceeded.")
+        .QueryTimeout => err_resp("504 Gateway Timeout", "query_timeout", "Query execution exceeded timeout quota.")
         .IoError => err_resp("500 Internal Server Error", "io_error", "Storage I/O error.")
     }
 }
@@ -189,6 +191,7 @@ priv fn map_proto_err(err: rowproto.Error) -> HttpResponse {
         .InvalidBookmark => err_resp("400 Bad Request", "invalid_bookmark", "Invalid session bookmark.")
         .TooManyParams => err_resp("400 Bad Request", "too_many_params", "Too many bound SQL parameters.")
         .TooManyStatements => err_resp("400 Bad Request", "too_many_statements", "Too many SQL statements in batch.")
+        .CorruptWalFrame => err_resp("500 Internal Server Error", "corrupt_wal_frame", "Corrupt physical WAL page frame.")
     }
 }
 
@@ -284,7 +287,7 @@ priv fn handle_request(
         let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
         let ro_flag = if config.readonly_replica { "true" } else { "false" }
         let d1_flag = if config.d1_compat { "true" } else { "false" }
-        let j = "{\"ok\":true,\"version\":\"${rowproto.BLOODROW_VERSION}\",\"node\":\"${rowproto.json_escape(config.node_name)}\",\"tls\":${tls_flag},\"d1_compat\":${d1_flag},\"readonly_replica\":${ro_flag},\"databases\":${st.databases},\"queries_total\":${st.queries_total},\"writes_total\":${st.writes_total},\"snapshots_total\":${st.snapshots_total},\"replications_total\":${st.replications_total},\"b4_uploads_total\":${st.b4_uploads_total},\"cluster_nodes\":${st.cluster_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes},\"pool_hits\":${st.pool_hits},\"pool_misses\":${st.pool_misses}}\n"
+        let j = "{\"ok\":true,\"version\":\"${rowproto.BLOODROW_VERSION}\",\"node\":\"${rowproto.json_escape(config.node_name)}\",\"tls\":${tls_flag},\"d1_compat\":${d1_flag},\"readonly_replica\":${ro_flag},\"databases\":${st.databases},\"queries_total\":${st.queries_total},\"writes_total\":${st.writes_total},\"snapshots_total\":${st.snapshots_total},\"replications_total\":${st.replications_total},\"wal_frames_replicated\":${st.wal_frames_replicated},\"compacted_ops_total\":${st.compacted_ops_total},\"b4_uploads_total\":${st.b4_uploads_total},\"max_db_bytes\":${config.max_db_bytes},\"query_timeout_ms\":${config.query_timeout_ms},\"cluster_nodes\":${st.cluster_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes},\"pool_hits\":${st.pool_hits},\"pool_misses\":${st.pool_misses}}\n"
         return json_resp("200 OK", j)
     }
 
@@ -483,6 +486,9 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
         b4_access_key: config.b4_access_key.clone(),
         b4_secret_key: config.b4_secret_key.clone(),
         snapshot_interval_ops: config.snapshot_interval_ops,
+        max_db_bytes: config.max_db_bytes,
+        query_timeout_ms: config.query_timeout_ms,
+        wal_frame_replication: config.wal_frame_replication,
     }
     let store = rowstore.RowStore.open(eng_cfg)
     defer { rowstore.RowStore.close(move store) }

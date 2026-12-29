@@ -207,6 +207,13 @@ priv fn bp_get_log_entry(addrs: Vec<str>, token: str, db: str, seq: u64) -> Opti
     }
 }
 
+/// Deletes a compacted log entry `br_log_<db>_<seq>` from `bloodpact` once superseded by a durable `b4` snapshot.
+priv fn bp_delete_log_entry(addrs: Vec<str>, token: str, db: str, seq: u64) -> bool needs { std.sys.Net } {
+    if addrs.is_empty() { return false }
+    let empty: [u8; 0] = []
+    bp_request(addrs, token, "DELETE", "/v1/kv/br_log_${db}_${seq}", empty).is_some()
+}
+
 /// Records the latest `b4` snapshot ID & seq for `db` in `bloodpact` for fast replica hydration.
 priv fn bp_record_latest_snapshot(addrs: Vec<str>, token: str, db: str, snap_id: str, seq: u64) needs { std.sys.Net } {
     if addrs.is_empty() { return }

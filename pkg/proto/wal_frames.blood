@@ -1,0 +1,281 @@
+/// Pure sans-I/O SQLite 3 Page-Level WAL-Frame / Page-Diff Physical Replication Codec (`BLRF`)
+/// and nondeterministic SQL detector (`caps: []`, zero `unsafe`).
+///
+/// Guarantees bit-for-bit identical replica convergence even for nondeterministic SQL functions
+/// (`RANDOM()`, `RANDOMBLOB()`, `CURRENT_TIMESTAMP`, `datetime('now')`, `unixepoch()`, etc.).
+namespace rowproto;
+
+pub const WAL_FRAME_MAGIC: u32 = 0x46524c42u32 // "BLRF"
+pub const DEFAULT_SQLITE_PAGE_SIZE: u32 = 4096u32
+priv const MAX_REPLICATED_DB_BYTES: u64 = 1_073_741_824u64 // 1 GiB safety cap
+
+/// Detects SQL statements containing nondeterministic functions whose logical re-execution
+/// could diverge across replicas (`RANDOM()`, `CURRENT_TIMESTAMP`, `DATETIME()`, etc.).
+pub fn is_nondeterministic_sql(sql: str) -> bool {
+    let up = ascii_upper(sql)
+    let ub = std.bytes.of_str(up)
+    let n = ub.len()
+    let i = 0u64
+
+    while i < n {
+        let c = ub[i]
+        // Line comment `-- ... \n`
+        if c == 45u8 && i + 1u64 < n && ub[i + 1u64] == 45u8 {
+            i = i + 2u64
+            while i < n && ub[i] != 10u8 { i = i + 1u64 }
+            continue
+        }
+        // Block comment `/* ... */`
+        if c == 47u8 && i + 1u64 < n && ub[i + 1u64] == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < n {
+                if ub[i] == 42u8 && ub[i + 1u64] == 47u8 { i = i + 2u64; break }
+                i = i + 1u64
+            }
+            continue
+        }
+        // Single-quoted literal `'...'`
+        if c == 39u8 {
+            i = i + 1u64
+            while i < n {
+                if ub[i] == 39u8 {
+                    if i + 1u64 < n && ub[i + 1u64] == 39u8 { i = i + 2u64; continue }
+                    i = i + 1u64
+                    break
+                }
+                i = i + 1u64
+            }
+            continue
+        }
+        if is_ident_byte(c) {
+            let start = i
+            while i < n && is_ident_byte(ub[i]) { i = i + 1u64 }
+            let tok = std.text.from_utf8_lossy(ub[start..i])
+            if tok == "RANDOM"
+                || tok == "RANDOMBLOB"
+                || tok == "CURRENT_TIMESTAMP"
+                || tok == "CURRENT_DATE"
+                || tok == "CURRENT_TIME"
+                || tok == "DATETIME"
+                || tok == "DATE"
+                || tok == "TIME"
+                || tok == "STRFTIME"
+                || tok == "UNIXEPOCH"
+                || tok == "JULIANDAY"
+            {
+                return true
+            }
+            continue
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Reads the SQLite 3 page size from the 100-byte database header (or falls back to 4096).
+pub fn detect_sqlite_page_size(db_bytes: [u8]) -> u32 {
+    if db_bytes.len() < 100u64 { return DEFAULT_SQLITE_PAGE_SIZE }
+    let raw = (db_bytes[16].to_u32() << 8u32) | db_bytes[17].to_u32()
+    if raw == 1u32 { return 65536u32 }
+    if raw >= 512u32 && (raw & (raw - 1u32)) == 0u32 { return raw }
+    DEFAULT_SQLITE_PAGE_SIZE
+}
+
+priv fn push_le32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_le64(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        out.push(((v >> (i * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn rd_le32(buf: [u8], pos: u64) -> u32 {
+    buf[pos].to_u32()
+        | (buf[pos + 1u64].to_u32() << 8u32)
+        | (buf[pos + 2u64].to_u32() << 16u32)
+        | (buf[pos + 3u64].to_u32() << 24u32)
+}
+
+priv fn rd_le64(buf: [u8], pos: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..8u64 {
+        v = v | (buf[pos + i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+/// Encodes all SQLite pages modified between `before` and `after` into a compact,
+/// BLAKE3-128 checksummed `BLRF` binary frame bundle.
+pub fn encode_page_diff(before: [u8], after: [u8], fallback_page_size: u32) -> Vec<u8> {
+    let ps = if after.len() >= 100u64 {
+        detect_sqlite_page_size(after)
+    } else if fallback_page_size >= 512u32 {
+        fallback_page_size
+    } else {
+        DEFAULT_SQLITE_PAGE_SIZE
+    }
+    let ps_u64 = ps.to_u64()
+    let num_pages = if after.is_empty() { 0u64 } else { (after.len() + ps_u64 - 1u64) / ps_u64 }
+
+    let dirty_pages: Vec<u64> = []
+    for pg in 0u64..num_pages {
+        let off = pg * ps_u64
+        let end = if off + ps_u64 <= after.len() { off + ps_u64 } else { after.len() }
+        let changed = if end > before.len() {
+            true
+        } else {
+            for bi in off..end {
+                if before[bi] != after[bi] { break true }
+            } else {
+                false
+            }
+        }
+        if changed {
+            dirty_pages.push(pg)
+        }
+    }
+
+    let h = std.hash.Blake3.new()
+    h.update(after)
+    let digest = h.finish()
+
+    let out: Vec<u8> = Vec.with_capacity(36u64 + dirty_pages.len() * (8u64 + ps_u64))
+    push_le32(mut out, WAL_FRAME_MAGIC)
+    push_le32(mut out, ps)
+    push_le64(mut out, after.len())
+    push_le32(mut out, dirty_pages.len().to_u32())
+    for di in 0u64..16u64 { out.push(digest[di]) }
+
+    for i in 0u64..dirty_pages.len() {
+        let pg = dirty_pages[i]
+        let off = pg * ps_u64
+        let end = if off + ps_u64 <= after.len() { off + ps_u64 } else { after.len() }
+        let clen = end - off
+        push_le32(mut out, pg.to_u32())
+        push_le32(mut out, clen.to_u32())
+        for bi in off..end { out.push(after[bi]) }
+    }
+    out
+}
+
+/// Applies a `BLRF` binary page-diff frame bundle onto `base`, verifying the resulting
+/// database's full BLAKE3-128 integrity digest before returning the updated `.sqlite` bytes.
+pub fn apply_page_diff(base: [u8], frame_bytes: [u8]) -> Vec<u8> fails { Error } {
+    if frame_bytes.len() < 36u64 { fail Error.CorruptWalFrame }
+    let magic = rd_le32(frame_bytes, 0u64)
+    if magic != WAL_FRAME_MAGIC { fail Error.CorruptWalFrame }
+    let ps = rd_le32(frame_bytes, 4u64)
+    if ps < 512u32 || ps > 65536u32 { fail Error.CorruptWalFrame }
+    let new_size = rd_le64(frame_bytes, 8u64)
+    if new_size > MAX_REPLICATED_DB_BYTES { fail Error.CorruptWalFrame }
+    let frame_count = rd_le32(frame_bytes, 16u64).to_u64()
+
+    let out: Vec<u8> = Vec.filled(new_size, 0u8)
+    let copy_n = if base.len() < new_size { base.len() } else { new_size }
+    for i in 0u64..copy_n { out[i] = base[i] }
+
+    let pos = 36u64
+    let ps_u64 = ps.to_u64()
+    for _ in 0u64..frame_count {
+        if pos + 8u64 > frame_bytes.len() { fail Error.CorruptWalFrame }
+        let pg = rd_le32(frame_bytes, pos).to_u64()
+        let clen = rd_le32(frame_bytes, pos + 4u64).to_u64()
+        pos = pos + 8u64
+        if clen > ps_u64 || pos + clen > frame_bytes.len() { fail Error.CorruptWalFrame }
+        let off = pg * ps_u64
+        if off + clen > new_size { fail Error.CorruptWalFrame }
+        for bi in 0u64..clen {
+            out[off + bi] = frame_bytes[pos + bi]
+        }
+        pos = pos + clen
+    }
+
+    let h = std.hash.Blake3.new()
+    h.update(out)
+    let actual = h.finish()
+    for di in 0u64..16u64 {
+        if actual[di] != frame_bytes[20u64 + di] {
+            fail Error.CorruptWalFrame
+        }
+    }
+    out
+}
+
+/// Encodes a `BLRF` page-diff bundle into the JSON envelope stored in `bloodpact` `br_log_<db>_<seq>`.
+pub fn encode_wal_frames_envelope(seq: u64, frame_bytes: [u8], after_blake3: str) -> str {
+    let b64 = base64_encode(frame_bytes)
+    "{\"__wal_frames_b64\":\"${b64}\",\"seq\":${seq},\"blake3\":\"${json_escape(after_blake3)}\"}"
+}
+
+/// Parses a `BLRF` page-diff envelope from `bloodpact` log JSON; returns `.None` for logical SQL batches.
+pub fn parse_wal_frames_envelope(op_json: str) -> Option<(Vec<u8>, str)> {
+    let raw = std.bytes.of_str(op_json)
+    let cur = std.json.Cursor.new(raw)
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        let frames_b64 = ""
+        let has_frames = false
+        let b3 = ""
+        while cur.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            if k == "__wal_frames_b64" && (f.value.kind()? is .Str) {
+                frames_b64 = f.value.as_str()?
+                has_frames = true
+            } else if k == "blake3" && (f.value.kind()? is .Str) {
+                b3 = f.value.as_str()?
+            }
+        }
+        if has_frames { .Some((base64_decode(frames_b64), b3)) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+test "wal_frames nondeterministic sql detector" {
+    assert(is_nondeterministic_sql("INSERT INTO t (r) VALUES (RANDOM())"))
+    assert(is_nondeterministic_sql("INSERT INTO t (ts) VALUES (CURRENT_TIMESTAMP)"))
+    assert(is_nondeterministic_sql("INSERT INTO t (ts) VALUES (datetime('now'))"))
+    assert(!is_nondeterministic_sql("INSERT INTO t (name) VALUES ('RANDOM() inside literal')"))
+    assert(!is_nondeterministic_sql("INSERT INTO t (id, name) VALUES (?, ?) -- CURRENT_TIMESTAMP comment"))
+}
+
+test "wal_frames blrf page diff roundtrip and corruption reject" {
+    let before: Vec<u8> = Vec.filled(8192u64, 0x11u8)
+    let after: Vec<u8> = Vec.filled(12288u64, 0x11u8)
+    // Modify only page 1 and append page 2.
+    after[4100] = 0xAAu8
+    after[4101] = 0xBBu8
+    after[8192] = 0xCCu8
+    after[12287] = 0xDDu8
+
+    let diff = encode_page_diff(before, after, 4096u32)
+    // Only 2 dirty pages (page 1 & page 2) should be encoded -> ~8244 bytes (not 12288).
+    assert(diff.len() < 9000u64)
+
+    let env = encode_wal_frames_envelope(7u64, diff, blake3_128_hex(after))
+    let .Some((decoded_diff, b3)) = parse_wal_frames_envelope(env) else {
+        assert(false)
+        return
+    }
+    assert(b3 == blake3_128_hex(after))
+
+    let patched_res: Result<Vec<u8>, Error> = try { .Ok(apply_page_diff(before, decoded_diff)?) } catch { e => .Err(e) }
+    match patched_res {
+        .Ok(patched) => {
+            assert(patched.len() == after.len())
+            assert(blake3_128_hex(patched) == blake3_128_hex(after))
+        }
+        .Err(_) => assert(false)
+    }
+
+    // Flip a byte inside the frame -> BLAKE3 integrity verification must reject!
+    let bad = diff.clone()
+    bad[50] = bad[50] ^ 0xffu8
+    let bad_res: Result<Vec<u8>, Error> = try { .Ok(apply_page_diff(before, bad)?) } catch { e => .Err(e) }
+    assert(bad_res is .Err(.CorruptWalFrame))
+}
