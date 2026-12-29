@@ -2,11 +2,11 @@
 /// Scales down to zero-socket embedded mode inside `bloodmist` and scales up via `bloodpact`
 /// CAS-fenced write replication and `b4` `4+2` RS point-in-time snapshots.
 Package {
-    name: "engine"
-    version: "0.1.0"
+    name: "rowstore"
+    version: "0.1.1"
     src: "."
     deps: [
-        Dep { name: "proto", caps: [] }
+        Dep { name: "rowproto", caps: [] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
     caps: [.Clock, .Fs, .Net, .Random, .Stdio]

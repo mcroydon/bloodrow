@@ -1,4 +1,4 @@
-namespace engine;
+namespace rowstore;
 
 test "engine: Config.local defaults to zero-network native embedded mode" {
     let cfg = Config.local("/tmp/br_local")
@@ -11,7 +11,7 @@ test "engine: Config.local defaults to zero-network native embedded mode" {
 }
 
 test "engine: SqlVal <-> bsqlite.OwnedVal lossless round-trip across all 5 SQLite storage classes" {
-    let input: Vec<proto.SqlVal> = [
+    let input: Vec<rowproto.SqlVal> = [
         .Null,
         .Int(-42i64),
         .Real(3.125),

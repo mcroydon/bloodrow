@@ -2,7 +2,7 @@
 ///
 /// Scales down to zero-socket native local files inside `bloodmist`, and scales up to a
 /// distributed cluster using `bloodpact` CAS-fenced replication + `b4` `4+2` RS snapshots.
-namespace engine;
+namespace rowstore;
 
 @derive(Copy, Eq)
 pub enum Error {
@@ -150,7 +150,7 @@ pub fn RowStore.remote_primary_for(this: RowStore, db: str) -> Option<str> {
     if this.config.cluster_nodes.len() <= 1u64 || this.config.advertise_addr.is_empty() {
         return .None
     }
-    match proto.primary_node_for_db(this.config.cluster_nodes, db) {
+    match rowproto.primary_node_for_db(this.config.cluster_nodes, db) {
         .Some(primary) => if primary != this.config.advertise_addr { .Some(primary) } else { .None }
         .None => .None
     }
@@ -173,7 +173,7 @@ priv fn RowStore.find_db(this: RowStore, name: str) -> Option<u64> {
 
 /// Creates a brand-new isolated SQLite 3 database file (`<data_dir>/dbs/<name>.sqlite`).
 pub fn RowStore.create_db(mut this: RowStore, name: str) -> DbInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
-    if !proto.is_valid_db_name(name) { fail Error.InvalidDbName }
+    if !rowproto.is_valid_db_name(name) { fail Error.InvalidDbName }
     if this.find_db(name).is_some() { fail Error.DbAlreadyExists }
     ensure_dir(this.config.data_dir)
     ensure_dir("${this.config.data_dir}/dbs")
@@ -219,7 +219,7 @@ pub fn RowStore.list_dbs(this: RowStore) -> Vec<DbInfo> needs { std.sys.Fs } {
 
 /// Inspects metadata for a single database.
 pub fn RowStore.db_info(this: RowStore, name: str) -> DbInfo needs { std.sys.Fs } fails { Error } {
-    if !proto.is_valid_db_name(name) { fail Error.InvalidDbName }
+    if !rowproto.is_valid_db_name(name) { fail Error.InvalidDbName }
     let .Some(idx) = this.find_db(name) else { fail Error.DbNotFound }
     let e = this.dbs[idx]
     DbInfo {
@@ -234,7 +234,7 @@ pub fn RowStore.db_info(this: RowStore, name: str) -> DbInfo needs { std.sys.Fs 
 /// Drops a database and deletes its `.sqlite` file from disk.
 pub fn RowStore.drop_db(mut this: RowStore, name: str) needs { std.sys.Fs } fails { Error } {
     if this.config.readonly_replica { fail Error.ReadOnlyReplica }
-    if !proto.is_valid_db_name(name) { fail Error.InvalidDbName }
+    if !rowproto.is_valid_db_name(name) { fail Error.InvalidDbName }
     let .Some(idx) = this.find_db(name) else { fail Error.DbNotFound }
     let _ = try { std.sys.Fs.remove(this.db_file_path(name))?; true } catch { std.sys.IoError { .. } => false }
     let kept: Vec<DbEntry> = []
@@ -247,7 +247,7 @@ pub fn RowStore.drop_db(mut this: RowStore, name: str) needs { std.sys.Fs } fail
 
 /// Reads the raw SQLite 3 database file bytes (`application/vnd.sqlite3`) for export/backup.
 pub fn RowStore.export_db_bytes(this: RowStore, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    if !proto.is_valid_db_name(name) { fail Error.InvalidDbName }
+    if !rowproto.is_valid_db_name(name) { fail Error.InvalidDbName }
     if this.find_db(name).is_none() { fail Error.DbNotFound }
     try { std.sys.Fs.read(this.db_file_path(name))? } catch { std.sys.IoError { .. } => fail Error.IoError }
 }
@@ -256,10 +256,10 @@ pub fn RowStore.export_db_bytes(this: RowStore, name: str) -> Vec<u8> needs { st
 pub fn RowStore.query(
     mut this: RowStore,
     db_name: str,
-    req: proto.QueryRequest,
-) -> proto.QueryResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Error } {
-    if !proto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
-    let kind = proto.classify_sql(req.sql)
+    req: rowproto.QueryRequest,
+) -> rowproto.QueryResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Error } {
+    if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
+    let kind = rowproto.classify_sql(req.sql)
     if kind == .Blocked { fail Error.BlockedSql }
     if kind == .Write && this.config.readonly_replica { fail Error.ReadOnlyReplica }
 
@@ -277,7 +277,7 @@ pub fn RowStore.query(
 
     // If client supplied a session bookmark on a read, catch up from bloodpact/b4 if behind!
     if kind == .Read && !req.bookmark.is_empty() {
-        match proto.parse_bookmark(req.bookmark, db_name) {
+        match rowproto.parse_bookmark(req.bookmark, db_name) {
             .Some(req_seq) => this.catchup_db_to(db_name, req_seq)?
             .None => {}
         }
@@ -302,25 +302,25 @@ pub fn RowStore.query(
         this.queries_total = this.queries_total + 1u64
         let cols: Vec<str> = Vec.with_capacity(rs.columns.len())
         for c in 0u64..rs.columns.len() { cols.push(rs.columns[c].name.clone()) }
-        let max_r = if rs.rows.len() > proto.MAX_ROWS_PER_QUERY { proto.MAX_ROWS_PER_QUERY } else { rs.rows.len() }
-        let rows: Vec<Vec<proto.SqlVal>> = Vec.with_capacity(max_r)
+        let max_r = if rs.rows.len() > rowproto.MAX_ROWS_PER_QUERY { rowproto.MAX_ROWS_PER_QUERY } else { rs.rows.len() }
+        let rows: Vec<Vec<rowproto.SqlVal>> = Vec.with_capacity(max_r)
         for r in 0u64..max_r {
-            let rv: Vec<proto.SqlVal> = Vec.with_capacity(rs.rows[r].vals.len())
+            let rv: Vec<rowproto.SqlVal> = Vec.with_capacity(rs.rows[r].vals.len())
             for c in 0u64..rs.rows[r].vals.len() {
                 rv.push(from_bsqlite_val(rs.rows[r].vals[c]))
             }
             rows.push(rv)
         }
-        return proto.QueryResult {
+        return rowproto.QueryResult {
             columns: cols,
             rows,
-            meta: proto.QueryMeta {
+            meta: rowproto.QueryMeta {
                 duration_us: dt_us,
                 changes: 0i64,
                 last_row_id: 0i64,
                 rows_read: max_r,
                 rows_written: 0u64,
-                bookmark: proto.format_bookmark(db_name, this.dbs[di].seq),
+                bookmark: rowproto.format_bookmark(db_name, this.dbs[di].seq),
                 served_by: this.config.node_name.clone(),
             },
         }
@@ -328,7 +328,7 @@ pub fn RowStore.query(
 
     // Write path: CAS-fence in `bloodpact` (if distributed) before committing!
     let cur_seq = this.dbs[di].seq
-    let op_json = proto.encode_batch_request_json([req.clone()])
+    let op_json = rowproto.encode_batch_request_json([req.clone()])
     let next_seq = if !this.config.bloodpact_addrs.is_empty() {
         let .Some(ns) = bp_append_replicated_op(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, cur_seq, op_json) else {
             fail Error.ReplicationConflict
@@ -362,16 +362,16 @@ pub fn RowStore.query(
     this.maybe_auto_snapshot(db_name, next_seq)
 
     let dt_us = (std.sys.Clock.now() - t0) / 1_000u64
-    proto.QueryResult {
+    rowproto.QueryResult {
         columns: [],
         rows: [],
-        meta: proto.QueryMeta {
+        meta: rowproto.QueryMeta {
             duration_us: dt_us,
             changes,
             last_row_id: last_id,
             rows_read: 0u64,
             rows_written: if changes > 0i64 { changes.to_u64() } else { 0u64 },
-            bookmark: proto.format_bookmark(db_name, next_seq),
+            bookmark: rowproto.format_bookmark(db_name, next_seq),
             served_by: this.config.node_name.clone(),
         },
     }
@@ -382,15 +382,15 @@ pub fn RowStore.query(
 pub fn RowStore.batch(
     mut this: RowStore,
     db_name: str,
-    stmts: Vec<proto.QueryRequest>,
-) -> Vec<proto.QueryResult> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Error } {
-    if !proto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
-    if stmts.len() > proto.MAX_BATCH_STMTS { fail Error.BlockedSql }
+    stmts: Vec<rowproto.QueryRequest>,
+) -> Vec<rowproto.QueryResult> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Error } {
+    if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
+    if stmts.len() > rowproto.MAX_BATCH_STMTS { fail Error.BlockedSql }
     let .Some(di) = this.find_db(db_name) else { fail Error.DbNotFound }
 
     let has_write = false
     for i in 0u64..stmts.len() {
-        let k = proto.classify_sql(stmts[i].sql)
+        let k = rowproto.classify_sql(stmts[i].sql)
         if k == .Blocked { fail Error.BlockedSql }
         if k == .Write { has_write = true }
     }
@@ -398,29 +398,29 @@ pub fn RowStore.batch(
 
     let path = this.db_file_path(db_name)
     let db = try { bsqlite.Database.open_rw_with_key(path, sip_key())? } catch { _ => fail Error.IoError }
-    let results: Vec<proto.QueryResult> = Vec.with_capacity(stmts.len())
+    let results: Vec<rowproto.QueryResult> = Vec.with_capacity(stmts.len())
     let ok = try {
         if has_write { let _ = db.exec("BEGIN")? }
         for i in 0u64..stmts.len() {
             let t0 = std.sys.Clock.now()
             let s = stmts[i]
-            let kind = proto.classify_sql(s.sql)
+            let kind = rowproto.classify_sql(s.sql)
             let p = to_bsqlite_params(s.params)
             if kind == .Read {
                 let rs = db.query_params(s.sql, p)?
                 let cols: Vec<str> = Vec.with_capacity(rs.columns.len())
                 for c in 0u64..rs.columns.len() { cols.push(rs.columns[c].name.clone()) }
-                let max_r = if rs.rows.len() > proto.MAX_ROWS_PER_QUERY { proto.MAX_ROWS_PER_QUERY } else { rs.rows.len() }
-                let rows: Vec<Vec<proto.SqlVal>> = Vec.with_capacity(max_r)
+                let max_r = if rs.rows.len() > rowproto.MAX_ROWS_PER_QUERY { rowproto.MAX_ROWS_PER_QUERY } else { rs.rows.len() }
+                let rows: Vec<Vec<rowproto.SqlVal>> = Vec.with_capacity(max_r)
                 for r in 0u64..max_r {
-                    let rv: Vec<proto.SqlVal> = Vec.with_capacity(rs.rows[r].vals.len())
+                    let rv: Vec<rowproto.SqlVal> = Vec.with_capacity(rs.rows[r].vals.len())
                     for c in 0u64..rs.rows[r].vals.len() { rv.push(from_bsqlite_val(rs.rows[r].vals[c])) }
                     rows.push(rv)
                 }
-                results.push(proto.QueryResult {
+                results.push(rowproto.QueryResult {
                     columns: cols,
                     rows,
-                    meta: proto.QueryMeta {
+                    meta: rowproto.QueryMeta {
                         duration_us: (std.sys.Clock.now() - t0) / 1_000u64,
                         changes: 0i64, last_row_id: 0i64, rows_read: max_r, rows_written: 0u64,
                         bookmark: "", served_by: this.config.node_name.clone(),
@@ -434,10 +434,10 @@ pub fn RowStore.batch(
                     db.exec_params(s.sql, p)?
                 }
                 let lid = db.last_insert_rowid()
-                results.push(proto.QueryResult {
+                results.push(rowproto.QueryResult {
                     columns: [],
                     rows: [],
-                    meta: proto.QueryMeta {
+                    meta: rowproto.QueryMeta {
                         duration_us: (std.sys.Clock.now() - t0) / 1_000u64,
                         changes: ch, last_row_id: lid, rows_read: 0u64,
                         rows_written: if ch > 0i64 { ch.to_u64() } else { 0u64 },
@@ -462,7 +462,7 @@ pub fn RowStore.batch(
     if has_write {
         let cur_seq = this.dbs[di].seq
         let next_seq = if !this.config.bloodpact_addrs.is_empty() {
-            let op_json = proto.encode_batch_request_json(stmts)
+            let op_json = rowproto.encode_batch_request_json(stmts)
             let .Some(ns) = bp_append_replicated_op(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, cur_seq, op_json) else {
                 fail Error.ReplicationConflict
             }
@@ -477,7 +477,7 @@ pub fn RowStore.batch(
         this.maybe_auto_snapshot(db_name, next_seq)
     }
 
-    let bm = proto.format_bookmark(db_name, this.dbs[di].seq)
+    let bm = rowproto.format_bookmark(db_name, this.dbs[di].seq)
     for i in 0u64..results.len() { results[i].meta.bookmark = bm.clone() }
     this.queries_total = this.queries_total + results.len()
     results
@@ -491,18 +491,18 @@ pub fn RowStore.apply_migration(
     migration_name: str,
     sql: str,
 ) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Error } {
-    if !proto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
-    if proto.classify_sql(sql) == .Blocked { fail Error.BlockedSql }
+    if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
+    if rowproto.classify_sql(sql) == .Blocked { fail Error.BlockedSql }
     if this.config.readonly_replica { fail Error.ReadOnlyReplica }
-    let check = this.query(db_name, proto.QueryRequest {
+    let check = this.query(db_name, rowproto.QueryRequest {
         sql: "SELECT name FROM _bloodrow_migrations WHERE name = ?",
         params: [.Text(migration_name.clone())],
         bookmark: "",
     })?
     if !check.rows.is_empty() { return false }
     let _ = this.batch(db_name, [
-        proto.QueryRequest { sql: sql.clone(), params: [], bookmark: "" },
-        proto.QueryRequest {
+        rowproto.QueryRequest { sql: sql.clone(), params: [], bookmark: "" },
+        rowproto.QueryRequest {
             sql: "INSERT INTO _bloodrow_migrations (name, applied_at) VALUES (?, ?)",
             params: [.Text(migration_name.clone()), .Int(now_epoch_s())],
             bookmark: "",
@@ -517,15 +517,15 @@ pub fn RowStore.create_snapshot(
     db_name: str,
     custom_id: str,
 ) -> SnapshotInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
-    if !proto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
+    if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
     let .Some(di) = this.find_db(db_name) else { fail Error.DbNotFound }
     let seq = this.dbs[di].seq
     let now_s = now_epoch_s()
     let sid = if custom_id.trim().is_empty() { "snap_${seq}_${now_s}" } else { custom_id.trim() }
-    if !proto.is_valid_snapshot_id(sid) { fail Error.InvalidSnapshotId }
+    if !rowproto.is_valid_snapshot_id(sid) { fail Error.InvalidSnapshotId }
 
     let raw = try { std.sys.Fs.read(this.db_file_path(db_name))? } catch { std.sys.IoError { .. } => fail Error.IoError }
-    let b3 = proto.blake3_128_hex(raw)
+    let b3 = rowproto.blake3_128_hex(raw)
     ensure_dir("${this.config.data_dir}/snapshots/${db_name}")
     let spath = this.snap_file_path(db_name, sid)
     try { std.sys.Fs.write_durable(spath, raw, .Ordered)? } catch { std.sys.IoError { .. } => fail Error.IoError }
@@ -557,7 +557,7 @@ pub fn RowStore.create_snapshot(
 }
 
 pub fn RowStore.list_snapshots(this: RowStore, db_name: str) -> Vec<SnapshotInfo> fails { Error } {
-    if !proto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
+    if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
     let .Some(di) = this.find_db(db_name) else { fail Error.DbNotFound }
     this.dbs[di].snapshots.clone()
 }
@@ -569,8 +569,8 @@ pub fn RowStore.restore_snapshot(
     snap_id: str,
 ) -> DbInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
     if this.config.readonly_replica { fail Error.ReadOnlyReplica }
-    if !proto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
-    if !proto.is_valid_snapshot_id(snap_id) { fail Error.InvalidSnapshotId }
+    if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
+    if !rowproto.is_valid_snapshot_id(snap_id) { fail Error.InvalidSnapshotId }
     let .Some(di) = this.find_db(db_name) else { fail Error.DbNotFound }
 
     // Prefer `b4` download if local snapshot file is missing (or always verify BLAKE3 if tracked).
@@ -589,7 +589,7 @@ pub fn RowStore.restore_snapshot(
     // Verify BLAKE3 checksum against catalog record if known!
     for i in 0u64..this.dbs[di].snapshots.len() {
         if this.dbs[di].snapshots[i].id == snap_id {
-            if proto.blake3_128_hex(snap_bytes) != this.dbs[di].snapshots[i].blake3_hex {
+            if rowproto.blake3_128_hex(snap_bytes) != this.dbs[di].snapshots[i].blake3_hex {
                 fail Error.IoError
             }
             break
@@ -637,7 +637,7 @@ pub fn RowStore.catchup_db_to(
         let .Some(op_json) = bp_get_log_entry(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, next_s) else {
             fail Error.BookmarkNotReached
         }
-        let stmts = try { proto.parse_batch_request_json(std.bytes.of_str(op_json))? } catch { _ => fail Error.SqlError }
+        let stmts = try { rowproto.parse_batch_request_json(std.bytes.of_str(op_json))? } catch { _ => fail Error.SqlError }
         this.apply_replicated_local(db_name, stmts)?
         cur = next_s
         this.dbs[di].seq = cur
@@ -649,7 +649,7 @@ pub fn RowStore.catchup_db_to(
 priv fn RowStore.apply_replicated_local(
     this: RowStore,
     db_name: str,
-    stmts: Vec<proto.QueryRequest>,
+    stmts: Vec<rowproto.QueryRequest>,
 ) needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let db = try { bsqlite.Database.open_rw_with_key(this.db_file_path(db_name), sip_key())? } catch { _ => fail Error.IoError }
     let ok = try {
@@ -691,7 +691,7 @@ priv fn RowStore.maybe_auto_snapshot(mut this: RowStore, db_name: str, seq: u64)
 // Value Conversion & Durable JSON Catalog (`bloodrow.catalog.json`)
 // ---------------------------------------------------------------------------
 
-priv fn to_bsqlite_params(ps: Vec<proto.SqlVal>) -> Vec<bsqlite.OwnedVal> {
+priv fn to_bsqlite_params(ps: Vec<rowproto.SqlVal>) -> Vec<bsqlite.OwnedVal> {
     let out: Vec<bsqlite.OwnedVal> = Vec.with_capacity(ps.len())
     for i in 0u64..ps.len() {
         match ps[i] {
@@ -705,7 +705,7 @@ priv fn to_bsqlite_params(ps: Vec<proto.SqlVal>) -> Vec<bsqlite.OwnedVal> {
     out
 }
 
-priv fn from_bsqlite_val(v: bsqlite.OwnedVal) -> proto.SqlVal {
+priv fn from_bsqlite_val(v: bsqlite.OwnedVal) -> rowproto.SqlVal {
     match v {
         .Null => .Null
         .Int(n) => .Int(n)
@@ -730,10 +730,10 @@ priv fn RowStore.save_catalog(this: RowStore) needs { std.sys.Fs } {
             if si > 0u64 { snaps = "${snaps}," }
             let sn = d.snapshots[si]
             let in_b4 = if sn.stored_in_b4 { "true" } else { "false" }
-            snaps = "${snaps}{\"id\":\"${proto.json_escape(sn.id)}\",\"seq\":${sn.seq},\"size_bytes\":${sn.size_bytes},\"blake3\":\"${proto.json_escape(sn.blake3_hex)}\",\"in_b4\":${in_b4},\"created\":${sn.created_epoch_s}}"
+            snaps = "${snaps}{\"id\":\"${rowproto.json_escape(sn.id)}\",\"seq\":${sn.seq},\"size_bytes\":${sn.size_bytes},\"blake3\":\"${rowproto.json_escape(sn.blake3_hex)}\",\"in_b4\":${in_b4},\"created\":${sn.created_epoch_s}}"
         }
         snaps = "${snaps}]"
-        j = "${j}{\"name\":\"${proto.json_escape(d.name)}\",\"seq\":${d.seq},\"created\":${d.created_epoch_s},\"snapshots\":${snaps}}"
+        j = "${j}{\"name\":\"${rowproto.json_escape(d.name)}\",\"seq\":${d.seq},\"created\":${d.created_epoch_s},\"snapshots\":${snaps}}"
     }
     j = "${j}]}\n"
     let _ = try { std.sys.Fs.write_durable("${this.config.data_dir}/bloodrow.catalog.json", std.bytes.of_str(j), .Ordered)?; true } catch { std.sys.IoError { .. } => false }

@@ -2,7 +2,7 @@
 /// - `bloodpact` Multi-VSR + PAR CAS-fenced per-DB sequence & replicated write log
 /// - `b4` S3/R2 SigV4-signed `.sqlite` snapshot upload & download (4+2 RS durability & fast hydration)
 /// - Peer write-forwarding HTTP client (when a write hits a non-primary HRW node)
-namespace engine;
+namespace rowstore;
 
 priv fn parse_hp_addr(addr: str) -> Option<(str, u16)> {
     let clean = addr.trim()
@@ -289,18 +289,18 @@ priv struct SigV4Req {
 
 priv fn b4_sigv4_headers(req: SigV4Req, body: [u8]) -> str needs { std.sys.Clock } {
     let (amz_date, date_stamp) = format_amz_date_now()
-    let payload_hash = proto.to_hex_lower(std.crypto.sha256(body))
+    let payload_hash = rowproto.to_hex_lower(std.crypto.sha256(body))
     let canon_hdrs = "host:${req.host_hdr}\nx-amz-content-sha256:${payload_hash}\nx-amz-date:${amz_date}\n"
     let signed_hdrs = "host;x-amz-content-sha256;x-amz-date"
     let canon_req = "${req.method}\n${req.path}\n\n${canon_hdrs}\n${signed_hdrs}\n${payload_hash}"
-    let canon_hash = proto.to_hex_lower(std.crypto.sha256(std.bytes.of_str(canon_req)))
+    let canon_hash = rowproto.to_hex_lower(std.crypto.sha256(std.bytes.of_str(canon_req)))
     let scope = "${date_stamp}/us-east-1/s3/aws4_request"
     let sts = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${canon_hash}"
     let k_date = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${req.secret_key}"), std.bytes.of_str(date_stamp))
     let k_reg = std.crypto.hmac_sha256(k_date, std.bytes.of_str("us-east-1"))
     let k_svc = std.crypto.hmac_sha256(k_reg, std.bytes.of_str("s3"))
     let k_sign = std.crypto.hmac_sha256(k_svc, std.bytes.of_str("aws4_request"))
-    let sig = proto.to_hex_lower(std.crypto.hmac_sha256(k_sign, std.bytes.of_str(sts)))
+    let sig = rowproto.to_hex_lower(std.crypto.hmac_sha256(k_sign, std.bytes.of_str(sts)))
     "x-amz-date: ${amz_date}\r\nx-amz-content-sha256: ${payload_hash}\r\nAuthorization: AWS4-HMAC-SHA256 Credential=${req.access_key}/${scope}, SignedHeaders=${signed_hdrs}, Signature=${sig}\r\n"
 }
 

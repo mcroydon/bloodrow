@@ -2,6 +2,11 @@
 
 All notable changes to `bloodrow` are documented here.
 
+## [0.1.1] - 2026-12-29
+
+### Changed
+- Renamed library packages to collision-free names (`rowproto`, `rowconfig`, `rowstore`, `rowserver`) so `bloodrow` can be embedded directly alongside `b4` (`engine`), `bloodkey` (`store`), `bloodbal` (`h1`), and `petard` (`daemon`) inside unified Blood hosts like `bloodmist`.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

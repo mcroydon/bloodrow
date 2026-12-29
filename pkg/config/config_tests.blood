@@ -1,4 +1,4 @@
-namespace config;
+namespace rowconfig;
 
 test "bloodrow config parses TOML, YAML, and JSON formats with multi-token auth" {
     assert detect_format("bloodrow.toml")? == .Toml

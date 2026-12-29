@@ -31,7 +31,7 @@ priv fn split_csv(s: str) -> Vec<str> {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    out_ln("bloodrow ${proto.BLOODROW_VERSION} — Pure-Blood Serverless Edge SQLite Engine (bsqlite + bloodpact + b4)")
+    out_ln("bloodrow ${rowproto.BLOODROW_VERSION} — Pure-Blood Serverless Edge SQLite Engine (bsqlite + bloodpact + b4)")
     out_ln("Usage:")
     out_ln("  bloodrow server   [--config bloodrow.{toml,yml,json}] [--listen 127.0.0.1:8200] [--data ./dbs]")
     out_ln("                    [--name br0] [--nodes h1:p1,...] [--bloodpact bp1:p1,...] [--b4 127.0.0.1:9000]")
@@ -66,7 +66,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         return 0u8
     }
     if args[0] == "--version" || args[0] == "-V" {
-        out_ln("bloodrow ${proto.BLOODROW_VERSION}")
+        out_ln("bloodrow ${rowproto.BLOODROW_VERSION}")
         return 0u8
     }
 
@@ -102,11 +102,11 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             } else { ci = ci + 1u64 }
         }
         let cfg = if !cfg_path.is_empty() {
-            try { config.load_file(cfg_path)? } catch {
-                config.Error { detail } => { std.sys.Stdio.eprintln("bloodrow server: ${detail}"); return 2u8 }
+            try { rowconfig.load_file(cfg_path)? } catch {
+                rowconfig.Error { detail } => { std.sys.Stdio.eprintln("bloodrow server: ${detail}"); return 2u8 }
             }
         } else {
-            config.Config.default()
+            rowconfig.Config.default()
         }
 
         let i = 1u64
@@ -133,12 +133,12 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             else if a == "--b4-secret-key" && i + 1u64 < args.len() { cfg.b4_secret_key = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--tls-cert" && i + 1u64 < args.len() { cfg.tls_cert = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--tls-key" && i + 1u64 < args.len() { cfg.tls_key = args[i + 1u64].clone(); i = i + 2u64 }
-            else if a == "--token" && i + 1u64 < args.len() { cfg.tokens.push(config.ApiToken { token: args[i + 1u64].clone(), readonly: false }); i = i + 2u64 }
+            else if a == "--token" && i + 1u64 < args.len() { cfg.tokens.push(rowconfig.ApiToken { token: args[i + 1u64].clone(), readonly: false }); i = i + 2u64 }
             else if a == "--readonly" { cfg.readonly_replica = true; i = i + 1u64 }
             else { i = i + 1u64 }
         }
-        return try { server.run(cfg)? } catch {
-            server.RunError { detail } => { std.sys.Stdio.eprintln("bloodrow server: ${detail}"); 1u8 }
+        return try { rowserver.run(cfg)? } catch {
+            rowserver.RunError { detail } => { std.sys.Stdio.eprintln("bloodrow server: ${detail}"); 1u8 }
         }
     }
 

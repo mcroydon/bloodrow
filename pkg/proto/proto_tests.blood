@@ -1,4 +1,4 @@
-namespace proto;
+namespace rowproto;
 
 test "db name validation blocks traversal and accepts valid identifiers" {
     assert is_valid_db_name("app_prod-1")

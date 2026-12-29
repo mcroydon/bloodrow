@@ -1,5 +1,5 @@
 /// Non-blocking `std.sys.Poll` HTTP/1.1 Keep-Alive & Native Pure-Blood TLS 1.3 Server for `bloodrow`.
-namespace server;
+namespace rowserver;
 
 priv const MAX_REQ_BODY: u64 = 16_777_216u64 // 16 MiB
 priv const MAX_HEADER_BYTES: u64 = 16_384u64
@@ -45,10 +45,10 @@ priv fn json_resp(status: str, body: str) -> HttpResponse {
 }
 
 priv fn err_resp(status: str, code: str, msg: str) -> HttpResponse {
-    json_resp(status, "{\"ok\":false,\"error\":\"${proto.json_escape(code)}\",\"message\":\"${proto.json_escape(msg)}\"}\n")
+    json_resp(status, "{\"ok\":false,\"error\":\"${rowproto.json_escape(code)}\",\"message\":\"${rowproto.json_escape(msg)}\"}\n")
 }
 
-priv fn map_engine_err(e: engine.Error) -> HttpResponse {
+priv fn map_engine_err(e: rowstore.Error) -> HttpResponse {
     match e {
         .InvalidDbName => err_resp("400 Bad Request", "invalid_db_name", "Database name must match ^[a-z0-9][a-z0-9_-]{0,62}$.")
         .InvalidSnapshotId => err_resp("400 Bad Request", "invalid_snapshot_id", "Invalid snapshot identifier.")
@@ -116,7 +116,7 @@ priv fn flush_wire_tx(raw_fd: i32, mut wire_tx: std.bytes.Bytes) -> bool needs {
 
 priv fn send_response(raw_fd: i32, mut st: SlotTls, mut wire_tx: std.bytes.Bytes, resp: HttpResponse, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
-    let head = "HTTP/1.1 ${resp.status}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: ${conn_hdr}\r\nX-Content-Type-Options: nosniff\r\nServer: bloodrow/${proto.BLOODROW_VERSION}\r\n${resp.extra_headers}\r\n"
+    let head = "HTTP/1.1 ${resp.status}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: ${conn_hdr}\r\nX-Content-Type-Options: nosniff\r\nServer: bloodrow/${rowproto.BLOODROW_VERSION}\r\n${resp.extra_headers}\r\n"
     let hb = std.bytes.of_str(head)
     if slot_tls_is_plain(st) {
         return send_vectored(raw_fd, hb, resp.body)
@@ -126,7 +126,7 @@ priv fn send_response(raw_fd: i32, mut st: SlotTls, mut wire_tx: std.bytes.Bytes
     flush_wire_tx(raw_fd, mut wire_tx)
 }
 
-priv fn check_bearer_auth(tokens: Vec<config.ApiToken>, auth_hdr: str) -> Option<bool> {
+priv fn check_bearer_auth(tokens: Vec<rowconfig.ApiToken>, auth_hdr: str) -> Option<bool> {
     // Returns `.Some(readonly_flag)` on success (or `.Some(false)` if auth disabled), `.None` if unauthorized.
     if tokens.is_empty() { return .Some(false) }
     let t = auth_hdr.trim()
@@ -138,7 +138,7 @@ priv fn check_bearer_auth(tokens: Vec<config.ApiToken>, auth_hdr: str) -> Option
     }
     if supplied.is_empty() { return .None }
     for i in 0u64..tokens.len() {
-        if proto.ct_eq_str(tokens[i].token, supplied) {
+        if rowproto.ct_eq_str(tokens[i].token, supplied) {
             return .Some(tokens[i].readonly)
         }
     }
@@ -165,7 +165,7 @@ priv struct ParsedHttpReq {
     bookmark_hdr: str
 }
 
-priv fn map_proto_err(err: proto.Error) -> HttpResponse {
+priv fn map_proto_err(err: rowproto.Error) -> HttpResponse {
     match err {
         .InvalidJson => err_resp("400 Bad Request", "invalid_json", "Malformed JSON request payload.")
         .InvalidSql => err_resp("400 Bad Request", "invalid_sql", "Missing or empty SQL statement.")
@@ -176,18 +176,18 @@ priv fn map_proto_err(err: proto.Error) -> HttpResponse {
     }
 }
 
-priv fn encode_db_info_json(d: engine.DbInfo) -> str {
-    "{\"name\":\"${proto.json_escape(d.name)}\",\"seq\":${d.seq},\"bookmark\":\"${proto.format_bookmark(d.name, d.seq)}\",\"size_bytes\":${d.size_bytes},\"created_epoch_s\":${d.created_epoch_s},\"snapshots\":${d.snapshots_count}}"
+priv fn encode_db_info_json(d: rowstore.DbInfo) -> str {
+    "{\"name\":\"${rowproto.json_escape(d.name)}\",\"seq\":${d.seq},\"bookmark\":\"${rowproto.format_bookmark(d.name, d.seq)}\",\"size_bytes\":${d.size_bytes},\"created_epoch_s\":${d.created_epoch_s},\"snapshots\":${d.snapshots_count}}"
 }
 
-priv fn encode_snap_info_json(s: engine.SnapshotInfo) -> str {
+priv fn encode_snap_info_json(s: rowstore.SnapshotInfo) -> str {
     let b4f = if s.stored_in_b4 { "true" } else { "false" }
-    "{\"id\":\"${proto.json_escape(s.id)}\",\"db\":\"${proto.json_escape(s.db)}\",\"seq\":${s.seq},\"size_bytes\":${s.size_bytes},\"blake3\":\"${proto.json_escape(s.blake3_hex)}\",\"stored_in_b4\":${b4f},\"created_epoch_s\":${s.created_epoch_s}}"
+    "{\"id\":\"${rowproto.json_escape(s.id)}\",\"db\":\"${rowproto.json_escape(s.db)}\",\"seq\":${s.seq},\"size_bytes\":${s.size_bytes},\"blake3\":\"${rowproto.json_escape(s.blake3_hex)}\",\"stored_in_b4\":${b4f},\"created_epoch_s\":${s.created_epoch_s}}"
 }
 
 priv fn handle_request(
-    mut store: engine.RowStore,
-    config: config.Config,
+    mut store: rowstore.RowStore,
+    config: rowconfig.Config,
     http_req: ParsedHttpReq,
     body: [u8],
 ) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
@@ -200,7 +200,7 @@ priv fn handle_request(
         let st = store.stats()
         let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
         let ro_flag = if config.readonly_replica { "true" } else { "false" }
-        let j = "{\"ok\":true,\"version\":\"${proto.BLOODROW_VERSION}\",\"node\":\"${proto.json_escape(config.node_name)}\",\"tls\":${tls_flag},\"readonly_replica\":${ro_flag},\"databases\":${st.databases},\"queries_total\":${st.queries_total},\"writes_total\":${st.writes_total},\"snapshots_total\":${st.snapshots_total},\"replications_total\":${st.replications_total},\"b4_uploads_total\":${st.b4_uploads_total},\"cluster_nodes\":${st.cluster_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
+        let j = "{\"ok\":true,\"version\":\"${rowproto.BLOODROW_VERSION}\",\"node\":\"${rowproto.json_escape(config.node_name)}\",\"tls\":${tls_flag},\"readonly_replica\":${ro_flag},\"databases\":${st.databases},\"queries_total\":${st.queries_total},\"writes_total\":${st.writes_total},\"snapshots_total\":${st.snapshots_total},\"replications_total\":${st.replications_total},\"b4_uploads_total\":${st.b4_uploads_total},\"cluster_nodes\":${st.cluster_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
         return json_resp("200 OK", j)
     }
 
@@ -245,15 +245,15 @@ priv fn handle_request(
             if method == "DELETE" {
                 if token_ro { return err_resp("403 Forbidden", "readonly_token", "Token is read-only.") }
                 try { store.drop_db(db)? } catch { e => return map_engine_err(e) }
-                return json_resp("200 OK", "{\"ok\":true,\"dropped\":\"${proto.json_escape(db)}\"}\n")
+                return json_resp("200 OK", "{\"ok\":true,\"dropped\":\"${rowproto.json_escape(db)}\"}\n")
             }
             return err_resp("405 Method Not Allowed", "method_not_allowed", "Method not allowed.")
         }
 
         if action == "query" && method == "POST" {
-            let req = try { proto.parse_query_request_json(body)? } catch { e => return map_proto_err(e) }
+            let req = try { rowproto.parse_query_request_json(body)? } catch { e => return map_proto_err(e) }
             if req.bookmark.is_empty() && !bookmark_hdr.is_empty() { req.bookmark = bookmark_hdr.clone() }
-            let kind = proto.classify_sql(req.sql)
+            let kind = rowproto.classify_sql(req.sql)
             if kind == .Blocked { return map_engine_err(.BlockedSql) }
             if kind == .Write && token_ro { return err_resp("403 Forbidden", "readonly_token", "Read-only token cannot execute write SQL.") }
 
@@ -261,7 +261,7 @@ priv fn handle_request(
             if kind == .Write {
                 match store.remote_primary_for(db) {
                     .Some(primary_addr) => {
-                        match engine.forward_http_request(engine.ForwardReq { target_node: primary_addr.clone(), method: "POST", path: path.clone(), auth_header: auth_hdr.clone() }, body) {
+                        match rowstore.forward_http_request(rowstore.ForwardReq { target_node: primary_addr.clone(), method: "POST", path: path.clone(), auth_header: auth_hdr.clone() }, body) {
                             .Some((code, fbody)) => return HttpResponse { status: status_line_for(code), content_type: "application/json", extra_headers: "X-Bloodrow-Forwarded: ${primary_addr}\r\n", body: fbody }
                             .None => return err_resp("502 Bad Gateway", "primary_unreachable", "Failed to forward write to primary ${primary_addr}.")
                         }
@@ -271,14 +271,14 @@ priv fn handle_request(
             }
 
             let res = try { store.query(db, req)? } catch { e => return map_engine_err(e) }
-            return json_resp("200 OK", "${proto.encode_query_result_json(res)}\n")
+            return json_resp("200 OK", "${rowproto.encode_query_result_json(res)}\n")
         }
 
         if action == "batch" && method == "POST" {
-            let stmts = try { proto.parse_batch_request_json(body)? } catch { e => return map_proto_err(e) }
+            let stmts = try { rowproto.parse_batch_request_json(body)? } catch { e => return map_proto_err(e) }
             let has_w = false
             for i in 0u64..stmts.len() {
-                let k = proto.classify_sql(stmts[i].sql)
+                let k = rowproto.classify_sql(stmts[i].sql)
                 if k == .Blocked { return map_engine_err(.BlockedSql) }
                 if k == .Write { has_w = true }
             }
@@ -286,7 +286,7 @@ priv fn handle_request(
             if has_w {
                 match store.remote_primary_for(db) {
                     .Some(primary_addr) => {
-                        match engine.forward_http_request(engine.ForwardReq { target_node: primary_addr.clone(), method: "POST", path: path.clone(), auth_header: auth_hdr.clone() }, body) {
+                        match rowstore.forward_http_request(rowstore.ForwardReq { target_node: primary_addr.clone(), method: "POST", path: path.clone(), auth_header: auth_hdr.clone() }, body) {
                             .Some((code, fbody)) => return HttpResponse { status: status_line_for(code), content_type: "application/json", extra_headers: "X-Bloodrow-Forwarded: ${primary_addr}\r\n", body: fbody }
                             .None => return err_resp("502 Bad Gateway", "primary_unreachable", "Failed to forward batch to primary.")
                         }
@@ -298,7 +298,7 @@ priv fn handle_request(
             let arr = ""
             for i in 0u64..res_list.len() {
                 if i > 0u64 { arr = "${arr}," }
-                arr = "${arr}${proto.encode_query_result_json(res_list[i])}"
+                arr = "${arr}${rowproto.encode_query_result_json(res_list[i])}"
             }
             return json_resp("200 OK", "{\"ok\":true,\"results\":[${arr}]}\n")
         }
@@ -310,7 +310,7 @@ priv fn handle_request(
             if mname.is_empty() || msql.is_empty() { return err_resp("400 Bad Request", "invalid_migration", "Expected {\"name\":\"...\",\"sql\":\"...\"}.") }
             let applied = try { store.apply_migration(db, mname, msql)? } catch { e => return map_engine_err(e) }
             let app_s = if applied { "true" } else { "false" }
-            return json_resp("200 OK", "{\"ok\":true,\"name\":\"${proto.json_escape(mname)}\",\"applied\":${app_s}}\n")
+            return json_resp("200 OK", "{\"ok\":true,\"name\":\"${rowproto.json_escape(mname)}\",\"applied\":${app_s}}\n")
         }
 
         if action == "snapshots" {
@@ -364,12 +364,12 @@ priv fn status_line_for(code: u16) -> str {
     else { "${code} Status" }
 }
 
-/// Runs the `bloodrow` HTTP/1.1 Keep-Alive (or native TLS 1.3 HTTPS) server.
-pub fn run(config: config.Config) -> u8 needs {
+/// Runs the `bloodrow` HTTP/1.1 Keep-Alive (or native TLS 1.3 HTTPS) rowserver.
+pub fn run(config: rowconfig.Config) -> u8 needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
 } fails { RunError } {
     let adv = if !config.advertise_addr.is_empty() { config.advertise_addr.clone() } else { "${config.bind_host}:${config.bind_port}" }
-    let eng_cfg = engine.Config {
+    let eng_cfg = rowstore.Config {
         data_dir: config.data_dir.clone(),
         node_name: config.node_name.clone(),
         advertise_addr: adv,
@@ -383,7 +383,7 @@ pub fn run(config: config.Config) -> u8 needs {
         b4_secret_key: config.b4_secret_key.clone(),
         snapshot_interval_ops: config.snapshot_interval_ops,
     }
-    let store = engine.RowStore.open(eng_cfg)
+    let store = rowstore.RowStore.open(eng_cfg)
 
     let tls_enabled = !config.tls_cert.is_empty() && !config.tls_key.is_empty()
     let tls_srv_opt: Option<tls.TlsServer> = if tls_enabled {
@@ -425,7 +425,7 @@ pub fn run(config: config.Config) -> u8 needs {
 
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128u64)
     let scheme = if tls_enabled { "https" } else { "http" }
-    std.sys.Stdio.eprintln("bloodrow ${proto.BLOODROW_VERSION} listening on ${scheme}://${config.bind_host}:${config.bind_port} node=${config.node_name} bloodpact=${config.bloodpact_addrs.len()} b4=${if config.b4_endpoint.is_empty() { "local" } else { config.b4_endpoint }}")
+    std.sys.Stdio.eprintln("bloodrow ${rowproto.BLOODROW_VERSION} listening on ${scheme}://${config.bind_host}:${config.bind_port} node=${config.node_name} bloodpact=${config.bloodpact_addrs.len()} b4=${if config.b4_endpoint.is_empty() { "local" } else { config.b4_endpoint }}")
 
     while true {
         events.clear()

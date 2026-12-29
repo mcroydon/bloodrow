@@ -1,12 +1,12 @@
 /// Non-blocking HTTP/1.1 Keep-Alive & Native Pure-Blood TLS 1.3 Server for `bloodrow`.
 Package {
-    name: "server"
-    version: "0.1.0"
+    name: "rowserver"
+    version: "0.1.1"
     src: "."
     deps: [
-        Dep { name: "proto", caps: [] }
-        Dep { name: "config", caps: [.Fs] }
-        Dep { name: "engine", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "rowproto", caps: [] }
+        Dep { name: "rowconfig", caps: [.Fs] }
+        Dep { name: "rowstore", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     caps: [.Clock, .Fs, .Net, .Random, .Stdio]

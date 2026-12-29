@@ -1,5 +1,5 @@
 /// Multi-format configuration loader for `bloodrow` (`.toml`, `.yml`/`.yaml`, `.json`).
-namespace config;
+namespace rowconfig;
 
 @derive(Copy, Eq)
 pub enum Format {

@@ -87,7 +87,7 @@ priv fn run_cli_db(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Net, std.s
             .None => { std.sys.Stdio.eprintln("bloodrow db list: connection failed"); 1u8 }
         }
     } else if action == "create" && !pos.is_empty() {
-        let j = "{\"name\":\"${proto.json_escape(pos[0])}\"}"
+        let j = "{\"name\":\"${rowproto.json_escape(pos[0])}\"}"
         match api_call(opts, "POST", "/v1/databases", std.bytes.of_str(j)) {
             .Some((st, body)) => { out_ln(body.trim()); if st >= 200u16 && st < 300u16 { 0u8 } else { 1u8 } }
             .None => { std.sys.Stdio.eprintln("bloodrow db create: connection failed"); 1u8 }
@@ -114,7 +114,7 @@ priv fn run_cli_query(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Net, st
         std.sys.Stdio.eprintln("usage: bloodrow query <db> <sql> [--endpoint host:port]")
         return 2u8
     }
-    let j = "{\"sql\":\"${proto.json_escape(pos[1])}\",\"params\":[]}"
+    let j = "{\"sql\":\"${rowproto.json_escape(pos[1])}\",\"params\":[]}"
     match api_call(opts, "POST", "/v1/databases/${pos[0]}/query", std.bytes.of_str(j)) {
         .Some((st, body)) => { out_ln(body.trim()); if st == 200u16 { 0u8 } else { 1u8 } }
         .None => { std.sys.Stdio.eprintln("bloodrow query: connection failed"); 1u8 }
@@ -135,7 +135,7 @@ priv fn run_cli_migrate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, s
     } else {
         pos[2].clone()
     }
-    let j = "{\"name\":\"${proto.json_escape(pos[1])}\",\"sql\":\"${proto.json_escape(sql)}\"}"
+    let j = "{\"name\":\"${rowproto.json_escape(pos[1])}\",\"sql\":\"${rowproto.json_escape(sql)}\"}"
     match api_call(opts, "POST", "/v1/databases/${pos[0]}/migrate", std.bytes.of_str(j)) {
         .Some((st, body)) => { out_ln(body.trim()); if st == 200u16 { 0u8 } else { 1u8 } }
         .None => { std.sys.Stdio.eprintln("bloodrow migrate: connection failed"); 1u8 }
@@ -157,13 +157,13 @@ priv fn run_cli_snapshot(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Net,
         }
     } else if action == "create" && !pos.is_empty() {
         let sid = if pos.len() > 1u64 { pos[1].clone() } else { "" }
-        let j = "{\"id\":\"${proto.json_escape(sid)}\"}"
+        let j = "{\"id\":\"${rowproto.json_escape(sid)}\"}"
         match api_call(opts, "POST", "/v1/databases/${pos[0]}/snapshots", std.bytes.of_str(j)) {
             .Some((st, body)) => { out_ln(body.trim()); if st >= 200u16 && st < 300u16 { 0u8 } else { 1u8 } }
             .None => { std.sys.Stdio.eprintln("bloodrow snapshot create: connection failed"); 1u8 }
         }
     } else if action == "restore" && pos.len() >= 2u64 {
-        let j = "{\"snapshot_id\":\"${proto.json_escape(pos[1])}\"}"
+        let j = "{\"snapshot_id\":\"${rowproto.json_escape(pos[1])}\"}"
         match api_call(opts, "POST", "/v1/databases/${pos[0]}/restore", std.bytes.of_str(j)) {
             .Some((st, body)) => { out_ln(body.trim()); if st == 200u16 { 0u8 } else { 1u8 } }
             .None => { std.sys.Stdio.eprintln("bloodrow snapshot restore: connection failed"); 1u8 }

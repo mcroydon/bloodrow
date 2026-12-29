@@ -7,7 +7,7 @@
 ## Features
 
 - **Zero-FFI Pure-Blood SQLite 3 (`bsqlite`):** Every database is a genuine `.sqlite` file on disk — export via `/v1/databases/:db/export` and inspect directly with standard `sqlite3`.
-- **Scale-Down Native & Embeddable:** Import `bloodrow/pkg/proto` and `bloodrow/pkg/engine` directly with `engine.Config.local(data_dir)` for zero-socket, zero-network local execution (no FFI/TUI dependencies in library packages).
+- **Scale-Down Native & Embeddable:** Import `bloodrow/pkg/proto` (`rowproto`) and `bloodrow/pkg/engine` (`rowstore`) directly with `rowstore.Config.local(data_dir)` for zero-socket, zero-network local execution (no FFI/TUI dependencies in library packages, and collision-free package names alongside `b4` and `bloodkey`).
 - **Scale-Up Distributed Architecture:**
   - **HRW Rendezvous Primary Placement:** Deterministic per-database primary selection across `--cluster-nodes` with transparent HTTP write forwarding (`X-Bloodrow-Forwarded`).
   - **CAS-Fenced Replication (`bloodpact`):** Authoritative per-database monotonic sequence numbers and replicated write logs coordinated through `bloodpact` Multi-VSR + PAR consensus.

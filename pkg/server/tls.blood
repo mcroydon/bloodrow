@@ -1,5 +1,5 @@
 /// Pure-Blood sans-IO TLS 1.3 transport adapter for `bloodrow` (`zero FFI`, `zero unsafe`).
-namespace server;
+namespace rowserver;
 
 priv const TLS_MAX_PLAIN_CHUNK: u64 = 16_384u64
 priv const TLS_WIRE_RX_CAP: u64 = 262_144u64
