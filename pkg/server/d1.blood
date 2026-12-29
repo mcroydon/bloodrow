@@ -1,0 +1,166 @@
+/// Opt-in Cloudflare D1 v4 REST API compatibility handler (`--d1-compat` / `d1_compat = true`).
+///
+/// Maps `/client/v4/accounts/:account_id/d1/database[/:db[/(query|raw|batch)]]` onto `rowstore.RowStore`
+/// while preserving Bearer token ACLs, SQL guardrails, session bookmarks (`x-d1-bookmark`),
+/// HRW write forwarding over Peer mTLS 1.3, and OpenTelemetry tracing.
+namespace rowserver;
+
+priv fn d1_err_resp(status: str, code: u32, msg: str) -> HttpResponse {
+    json_resp(status, "${rowproto.encode_d1_error_json(code, msg)}\n")
+}
+
+priv fn map_d1_engine_err(e: rowstore.Error) -> HttpResponse {
+    match e {
+        .InvalidDbName => d1_err_resp("400 Bad Request", 7400u32, "Invalid database name (expected ^[a-z0-9][a-z0-9_-]{0,62}$).")
+        .InvalidSnapshotId => d1_err_resp("400 Bad Request", 7400u32, "Invalid snapshot identifier.")
+        .DbAlreadyExists => d1_err_resp("409 Conflict", 7409u32, "Database already exists.")
+        .DbNotFound => d1_err_resp("404 Not Found", 7404u32, "The requested database does not exist.")
+        .BlockedSql => d1_err_resp("403 Forbidden", 7500u32, "Statement blocked by tenant isolation policy.")
+        .ReadOnlyReplica => d1_err_resp("403 Forbidden", 7500u32, "Node is configured as a read-only replica.")
+        .SqlError => d1_err_resp("400 Bad Request", 7500u32, "SQL execution failed.")
+        .BookmarkNotReached => d1_err_resp("503 Service Unavailable", 7503u32, "Replica has not reached the requested session bookmark.")
+        .ReplicationConflict => d1_err_resp("409 Conflict", 7409u32, "Write fencing conflict in bloodpact; retry on primary.")
+        .SnapshotNotFound => d1_err_resp("404 Not Found", 7404u32, "Snapshot not found.")
+        .IoError => d1_err_resp("500 Internal Server Error", 7500u32, "Storage I/O error.")
+    }
+}
+
+priv fn map_d1_proto_err(err: rowproto.Error) -> HttpResponse {
+    match err {
+        .InvalidJson => d1_err_resp("400 Bad Request", 7400u32, "Malformed JSON request payload.")
+        .InvalidSql => d1_err_resp("400 Bad Request", 7400u32, "Missing or empty SQL statement.")
+        .InvalidDbName => d1_err_resp("400 Bad Request", 7400u32, "Invalid database name.")
+        .InvalidBookmark => d1_err_resp("400 Bad Request", 7400u32, "Invalid session bookmark.")
+        .TooManyParams => d1_err_resp("400 Bad Request", 7400u32, "Too many bound SQL parameters.")
+        .TooManyStatements => d1_err_resp("400 Bad Request", 7400u32, "Too many SQL statements in batch.")
+    }
+}
+
+priv fn db_size_after_best_effort(store: rowstore.RowStore, db: str) -> u64 needs { std.sys.Fs } {
+    let r: Result<rowstore.DbInfo, rowstore.Error> = try { .Ok(store.db_info(db)?) } catch { e => .Err(e) }
+    match r {
+        .Ok(info) => info.size_bytes
+        .Err(_) => 0u64
+    }
+}
+
+priv fn handle_d1_compat(
+    mut store: rowstore.RowStore,
+    config: rowconfig.Config,
+    grant: AuthGrant,
+    route: rowproto.D1Route,
+    http_req: ParsedHttpReq,
+    body: [u8],
+) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let method = http_req.method
+    let token_ro = grant.readonly
+    let is_primary = !config.readonly_replica
+
+    match route {
+        .ListOrCreate { .. } => {
+            if method == "GET" {
+                let list = store.list_dbs()
+                let recs: Vec<rowproto.D1DbRecord> = []
+                for i in 0u64..list.len() {
+                    if auth_allows_db(grant, list[i].name) {
+                        recs.push(rowproto.D1DbRecord {
+                            name: list[i].name.clone(),
+                            size_bytes: list[i].size_bytes,
+                            created_epoch_s: list[i].created_epoch_s,
+                        })
+                    }
+                }
+                return json_resp("200 OK", "${rowproto.encode_d1_db_list_json(recs)}\n")
+            }
+            if method == "POST" {
+                if token_ro { return d1_err_resp("403 Forbidden", 7403u32, "Token is read-only.") }
+                let name = match parse_json_str_key(body, "name") { .Some(v) => v, .None => "" }
+                if !auth_allows_db(grant, name) {
+                    return d1_err_resp("403 Forbidden", 7403u32, "Token is not authorized for database '${name}'.")
+                }
+                let info = try { store.create_db(name)? } catch { e => return map_d1_engine_err(e) }
+                let rec = rowproto.D1DbRecord { name: info.name, size_bytes: info.size_bytes, created_epoch_s: info.created_epoch_s }
+                return json_resp("200 OK", "${rowproto.encode_d1_db_json(rec)}\n")
+            }
+            d1_err_resp("405 Method Not Allowed", 7405u32, "Method not allowed.")
+        }
+        .Database { db, .. } => {
+            if !auth_allows_db(grant, db) {
+                return d1_err_resp("403 Forbidden", 7403u32, "Token is not authorized for database '${db}'.")
+            }
+            if method == "GET" {
+                let info = try { store.db_info(db)? } catch { e => return map_d1_engine_err(e) }
+                let rec = rowproto.D1DbRecord { name: info.name, size_bytes: info.size_bytes, created_epoch_s: info.created_epoch_s }
+                return json_resp("200 OK", "${rowproto.encode_d1_db_json(rec)}\n")
+            }
+            if method == "DELETE" {
+                if token_ro { return d1_err_resp("403 Forbidden", 7403u32, "Token is read-only.") }
+                try { store.drop_db(db)? } catch { e => return map_d1_engine_err(e) }
+                return json_resp("200 OK", "${rowproto.encode_d1_delete_json()}\n")
+            }
+            d1_err_resp("405 Method Not Allowed", 7405u32, "Method not allowed.")
+        }
+        .Query { db, .. } | .Raw { db, .. } => {
+            let is_raw = route is .Raw { .. }
+            if method != "POST" { return d1_err_resp("405 Method Not Allowed", 7405u32, "Method not allowed.") }
+            if !auth_allows_db(grant, db) {
+                return d1_err_resp("403 Forbidden", 7403u32, "Token is not authorized for database '${db}'.")
+            }
+            let req = try { rowproto.parse_query_request_json(body)? } catch { e => return map_d1_proto_err(e) }
+            if req.bookmark.is_empty() && !http_req.bookmark_hdr.is_empty() { req.bookmark = http_req.bookmark_hdr.clone() }
+            let kind = rowproto.classify_sql(req.sql)
+            if kind == .Blocked { return map_d1_engine_err(.BlockedSql) }
+            if kind == .Write && token_ro {
+                return d1_err_resp("403 Forbidden", 7403u32, "Read-only token cannot execute write SQL.")
+            }
+            if kind == .Write {
+                if try_forward_write(store, config, db, http_req, body) is .Some(fresp) {
+                    return fresp
+                }
+            }
+            let res = try { store.query(db, req)? } catch { e => return map_d1_engine_err(e) }
+            let sz = db_size_after_best_effort(store, db)
+            let bm = res.meta.bookmark.clone()
+            let extra = if bm.is_empty() { "" } else { "x-d1-bookmark: ${bm}\r\n" }
+            let options = rowproto.D1EncodeOptions { size_after: sz, is_primary, raw_rows: is_raw }
+            HttpResponse {
+                status: "200 OK",
+                content_type: "application/json",
+                extra_headers: extra,
+                body: std.bytes.of_str("${rowproto.encode_d1_query_json(res, options)}\n"),
+            }
+        }
+        .Batch { db, .. } => {
+            if method != "POST" { return d1_err_resp("405 Method Not Allowed", 7405u32, "Method not allowed.") }
+            if !auth_allows_db(grant, db) {
+                return d1_err_resp("403 Forbidden", 7403u32, "Token is not authorized for database '${db}'.")
+            }
+            let stmts = try { rowproto.parse_batch_request_json(body)? } catch { e => return map_d1_proto_err(e) }
+            let has_w = false
+            for i in 0u64..stmts.len() {
+                let k = rowproto.classify_sql(stmts[i].sql)
+                if k == .Blocked { return map_d1_engine_err(.BlockedSql) }
+                if k == .Write { has_w = true }
+            }
+            if has_w && token_ro {
+                return d1_err_resp("403 Forbidden", 7403u32, "Read-only token cannot execute write batch.")
+            }
+            if has_w {
+                if try_forward_write(store, config, db, http_req, body) is .Some(fresp) {
+                    return fresp
+                }
+            }
+            let res_list = try { store.batch(db, stmts)? } catch { e => return map_d1_engine_err(e) }
+            let sz = db_size_after_best_effort(store, db)
+            let last_bm = if !res_list.is_empty() { res_list[res_list.len() - 1u64].meta.bookmark.clone() } else { "" }
+            let extra = if last_bm.is_empty() { "" } else { "x-d1-bookmark: ${last_bm}\r\n" }
+            let options = rowproto.D1EncodeOptions { size_after: sz, is_primary, raw_rows: false }
+            HttpResponse {
+                status: "200 OK",
+                content_type: "application/json",
+                extra_headers: extra,
+                body: std.bytes.of_str("${rowproto.encode_d1_batch_json(res_list, options)}\n"),
+            }
+        }
+    }
+}

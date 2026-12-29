@@ -1,0 +1,193 @@
+/// Cloudflare D1 v4 REST API compatibility codecs & route parser (`caps: []`, zero `unsafe`).
+///
+/// Shared by both `bloodrow server --d1-compat` and embedded `bloodmist --d1-compat` so clients
+/// expecting the Cloudflare D1 HTTP envelope (`{"success":true,"errors":[],"messages":[],"result":...}`)
+/// can talk directly to `bloodrow` over `/client/v4/accounts/:account_id/d1/database...`.
+namespace rowproto;
+
+pub enum D1Route {
+    ListOrCreate { account_id: str }
+    Database { account_id: str, db: str }
+    Query { account_id: str, db: str }
+    Raw { account_id: str, db: str }
+    Batch { account_id: str, db: str }
+}
+
+pub struct D1DbRecord {
+    pub name: str
+    pub size_bytes: u64
+    pub created_epoch_s: i64
+}
+
+/// Parses `/client/v4/accounts/:account_id/d1/database[/:db[/:action]]`.
+pub fn parse_d1_route(path: str) -> Option<D1Route> {
+    let prefix = "/client/v4/accounts/"
+    if !path.starts_with(prefix) { return .None }
+    let pb = std.bytes.of_str(path)
+    let rest = std.text.from_utf8_lossy(pb[20u64..pb.len()])
+    let segs = rest.split("/")
+    // Expect: [account_id, "d1", "database", ...]
+    if segs.len() < 3u64 { return .None }
+    let acct = segs[0].clone()
+    if acct.is_empty() || segs[1] != "d1" || segs[2] != "database" { return .None }
+
+    if segs.len() == 3u64 || (segs.len() == 4u64 && segs[3].is_empty()) {
+        return .Some(.ListOrCreate { account_id: acct })
+    }
+    let db = segs[3].clone()
+    if db.is_empty() { return .None }
+    if segs.len() == 4u64 || (segs.len() == 5u64 && segs[4].is_empty()) {
+        return .Some(.Database { account_id: acct, db })
+    }
+    if segs.len() == 5u64 || (segs.len() == 6u64 && segs[5].is_empty()) {
+        let act = segs[4]
+        if act == "query" { return .Some(.Query { account_id: acct, db }) }
+        if act == "raw" { return .Some(.Raw { account_id: acct, db }) }
+        if act == "batch" { return .Some(.Batch { account_id: acct, db }) }
+    }
+    .None
+}
+
+/// Encodes a Cloudflare D1 v4 error envelope: `{"success":false,"errors":[{"code":...,"message":"..."}],"messages":[],"result":null}`.
+pub fn encode_d1_error_json(code: u32, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64 + std.bytes.of_str(message).len())
+    out.push_str("{\"success\":false,\"errors\":[{\"code\":${code},\"message\":\"")
+    push_json_escaped(mut out, message)
+    out.push_str("\"}],\"messages\":[],\"result\":null}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_d1_db_obj(mut out: std.bytes.Bytes, d: D1DbRecord) {
+    out.push_str("{\"uuid\":\"")
+    push_json_escaped(mut out, d.name)
+    out.push_str("\",\"name\":\"")
+    push_json_escaped(mut out, d.name)
+    out.push_str("\",\"version\":\"production\",\"created_at\":\"${d.created_epoch_s}\",\"file_size\":${d.size_bytes}}")
+}
+
+/// Encodes a single D1 database object inside the Cloudflare v4 envelope.
+pub fn encode_d1_db_json(d: D1DbRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"success\":true,\"errors\":[],\"messages\":[],\"result\":")
+    push_d1_db_obj(mut out, d)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Encodes a list of D1 database objects inside the Cloudflare v4 envelope.
+pub fn encode_d1_db_list_json(dbs: Vec<D1DbRecord>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + dbs.len() * 128u64)
+    out.push_str("{\"success\":true,\"errors\":[],\"messages\":[],\"result\":[")
+    for i in 0u64..dbs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_d1_db_obj(mut out, dbs[i])
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Encodes an empty-object D1 delete confirmation envelope.
+pub fn encode_d1_delete_json() -> str {
+    "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":{}}"
+}
+
+priv fn push_d1_duration_ms(mut out: std.bytes.Bytes, duration_us: u64) {
+    let whole = duration_us / 1000u64
+    let frac = duration_us % 1000u64
+    if frac < 10u64 {
+        out.push_str("${whole}.00${frac}")
+    } else if frac < 100u64 {
+        out.push_str("${whole}.0${frac}")
+    } else {
+        out.push_str("${whole}.${frac}")
+    }
+}
+
+priv fn push_d1_result_item(mut out: std.bytes.Bytes, res: QueryResult, size_after: u64, is_primary: bool, raw_rows: bool) {
+    out.push_str("{\"results\":")
+    if raw_rows {
+        // Cloudflare D1 `/raw` format: {"columns":[...],"rows":[[...],...]}
+        out.push_str("{\"columns\":[")
+        for i in 0u64..res.columns.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_byte(34u8)
+            push_json_escaped(mut out, res.columns[i])
+            out.push_byte(34u8)
+        }
+        out.push_str("],\"rows\":[")
+        for r in 0u64..res.rows.len() {
+            if r > 0u64 { out.push_byte(44u8) }
+            out.push_byte(91u8)
+            let row = res.rows[r]
+            for c in 0u64..row.len() {
+                if c > 0u64 { out.push_byte(44u8) }
+                push_sql_val_json(mut out, row[c])
+            }
+            out.push_byte(93u8)
+        }
+        out.push_str("]}")
+    } else {
+        // Cloudflare D1 `/query` format: [{col: val, ...}, ...]
+        out.push_byte(91u8)
+        let col_keys: Vec<str> = Vec.with_capacity(res.columns.len())
+        for c in 0u64..res.columns.len() {
+            col_keys.push("\"${json_escape(res.columns[c])}\":")
+        }
+        for r in 0u64..res.rows.len() {
+            if r > 0u64 { out.push_byte(44u8) }
+            out.push_byte(123u8)
+            let row = res.rows[r]
+            for c in 0u64..row.len() {
+                if c > 0u64 { out.push_byte(44u8) }
+                if c < col_keys.len() {
+                    out.push_str(col_keys[c])
+                } else {
+                    out.push_str("\"col_${c}\":")
+                }
+                push_sql_val_json(mut out, row[c])
+            }
+            out.push_byte(125u8)
+        }
+        out.push_byte(93u8)
+    }
+
+    let m = res.meta
+    let changed_db = if m.changes > 0i64 || m.rows_written > 0u64 { "true" } else { "false" }
+    let prim_s = if is_primary { "true" } else { "false" }
+    out.push_str(",\"success\":true,\"meta\":{\"served_by\":\"")
+    push_json_escaped(mut out, m.served_by)
+    out.push_str("\",\"served_by_region\":\"LOCAL\",\"served_by_primary\":${prim_s},\"duration\":")
+    push_d1_duration_ms(mut out, m.duration_us)
+    out.push_str(",\"changes\":${m.changes},\"last_row_id\":${m.last_row_id},\"changed_db\":${changed_db},\"size_after\":${size_after},\"rows_read\":${m.rows_read},\"rows_written\":${m.rows_written},\"bookmark\":\"")
+    push_json_escaped(mut out, m.bookmark)
+    out.push_str("\"}}")
+}
+
+@derive(Copy, Eq)
+pub struct D1EncodeOptions {
+    pub size_after: u64
+    pub is_primary: bool
+    pub raw_rows: bool
+}
+
+/// Encodes a single query result in the Cloudflare D1 v4 envelope (`result: [ { results, success, meta } ]`).
+pub fn encode_d1_query_json(res: QueryResult, options: D1EncodeOptions) -> str {
+    let est = 320u64 + res.rows.len() * (32u64 + res.columns.len() * 24u64)
+    let out = std.bytes.Bytes.with_capacity(est)
+    out.push_str("{\"success\":true,\"errors\":[],\"messages\":[],\"result\":[")
+    push_d1_result_item(mut out, res, options.size_after, options.is_primary, options.raw_rows)
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Encodes multiple batch query results in the Cloudflare D1 v4 envelope.
+pub fn encode_d1_batch_json(results: Vec<QueryResult>, options: D1EncodeOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + results.len() * 256u64)
+    out.push_str("{\"success\":true,\"errors\":[],\"messages\":[],\"result\":[")
+    for i in 0u64..results.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_d1_result_item(mut out, results[i], options.size_after, options.is_primary, options.raw_rows)
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}

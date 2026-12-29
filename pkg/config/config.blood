@@ -26,6 +26,7 @@ pub struct Config {
     pub node_name: str
     pub advertise_addr: str
     pub readonly_replica: bool
+    pub d1_compat: bool
     pub tls_cert: str
     pub tls_key: str
     pub peer_ca: str
@@ -52,6 +53,7 @@ pub fn Config.default() -> Config {
         node_name: "br0",
         advertise_addr: "",
         readonly_replica: false,
+        d1_compat: false,
         tls_cert: "",
         tls_key: "",
         peer_ca: "",
@@ -176,6 +178,7 @@ priv fn apply_int_kv(mut cfg: Config, key: str, v: i64) fails { Error } {
 
 priv fn apply_bool_kv(mut cfg: Config, key: str, v: bool) fails { Error } {
     if key == "readonly_replica" || key == "readonly" { cfg.readonly_replica = v }
+    else if key == "d1_compat" { cfg.d1_compat = v }
     else { fail Error { detail: "unknown boolean config key '${key}'" } }
 }
 
@@ -277,7 +280,7 @@ priv fn apply_yaml_mapping(mut cfg: Config, doc: yaml.Doc, node: yaml.NodeId) fa
             if doc.as_i64(nid) is .Some(iv) { apply_int_kv(mut cfg, k, iv)? }
         }
     }
-    let bkeys: [str; 2] = ["readonly_replica", "readonly"]
+    let bkeys: [str; 3] = ["readonly_replica", "readonly", "d1_compat"]
     for k in bkeys {
         if doc.get(node, k) is .Some(nid) {
             if doc.as_bool(nid) is .Some(bv) { apply_bool_kv(mut cfg, k, bv)? }

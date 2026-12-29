@@ -89,3 +89,40 @@ test "HRW placement deterministically distributes databases across cluster nodes
     let ranked = select_nodes_hrw(nodes, "analytics")
     assert ranked.len() == 3u64
 }
+
+test "D1 compatibility route parser and JSON envelopes match Cloudflare v4 shape" {
+    assert parse_d1_route("/v1/databases/app/query").is_none()
+    assert parse_d1_route("/client/v4/accounts/acct1/d1/database") is .Some(.ListOrCreate { account_id: "acct1" })
+    assert parse_d1_route("/client/v4/accounts/acct1/d1/database/app") is .Some(.Database { account_id: "acct1", db: "app" })
+    assert parse_d1_route("/client/v4/accounts/acct1/d1/database/app/query") is .Some(.Query { account_id: "acct1", db: "app" })
+    assert parse_d1_route("/client/v4/accounts/acct1/d1/database/app/raw") is .Some(.Raw { account_id: "acct1", db: "app" })
+    assert parse_d1_route("/client/v4/accounts/acct1/d1/database/app/batch") is .Some(.Batch { account_id: "acct1", db: "app" })
+
+    let res = QueryResult {
+        columns: ["id", "name"],
+        rows: [[SqlVal.Int(1i64), SqlVal.Text("alice")]],
+        meta: QueryMeta {
+            duration_us: 1250u64,
+            changes: 0i64,
+            last_row_id: 0i64,
+            rows_read: 1u64,
+            rows_written: 0u64,
+            bookmark: "app:2",
+            served_by: "br0",
+        },
+    }
+    let qj = encode_d1_query_json(res, D1EncodeOptions { size_after: 8192u64, is_primary: true, raw_rows: false })
+    assert qj.contains("\"success\":true")
+    assert qj.contains("\"results\":[{\"id\":1,\"name\":\"alice\"}]")
+    assert qj.contains("\"duration\":1.250")
+    assert qj.contains("\"bookmark\":\"app:2\"")
+
+    let rj = encode_d1_query_json(res, D1EncodeOptions { size_after: 8192u64, is_primary: true, raw_rows: true })
+    assert rj.contains("\"columns\":[\"id\",\"name\"]")
+    assert rj.contains("\"rows\":[[1,\"alice\"]]")
+
+    let ej = encode_d1_error_json(7400u32, "syntax error")
+    assert ej.contains("\"success\":false")
+    assert ej.contains("\"code\":7400")
+    assert ej.contains("\"result\":null")
+}

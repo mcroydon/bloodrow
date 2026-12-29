@@ -2,7 +2,7 @@
 /// and live cluster TUI dashboard (`bloodrow --top`).
 Package {
     name: "bloodrow"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     entry: "bloodrow.main"
     ffi: .Some { value: Ffi {} }

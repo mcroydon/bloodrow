@@ -2,6 +2,14 @@
 
 All notable changes to `bloodrow` are documented here.
 
+## [0.3.1] - 2026-12-29
+
+### Added
+- **Opt-In Cloudflare D1 v4 REST Compatibility Layer (`--d1-compat` / `d1_compat = true`):**
+  - Pure sans-I/O route parser and D1 JSON encoders in `pkg/proto/d1.blood` (`parse_d1_route`, `encode_d1_query_json`, `encode_d1_batch_json`, `encode_d1_db_json`, `encode_d1_db_list_json`, `encode_d1_error_json`) reusable by both standalone `bloodrow server` and embedded `bloodmist`.
+  - Mounts `/client/v4/accounts/:account_id/d1/database[/:db[/(query|raw|batch)]]` when `--d1-compat` is enabled (returns `404` when disabled), preserving Bearer token ACLs, SQL guardrails, `x-d1-bookmark` session bookmarks, HRW write forwarding over Peer mTLS 1.3, and OpenTelemetry spans.
+  - Added `tools/conformance/d1_compat_probe.py` (`7/7` probes passing, `11/11` unit tests, `0` lint findings) wired into `.github/workflows/ci.yml`.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

@@ -2,7 +2,7 @@
 /// and HRW Rendezvous database placement for `bloodrow` (`caps: []`, zero `unsafe`).
 namespace rowproto;
 
-pub const BLOODROW_VERSION: str = "0.3.0"
+pub const BLOODROW_VERSION: str = "0.3.1"
 pub const MAX_PARAMS: u64 = 1024u64
 pub const MAX_BATCH_STMTS: u64 = 256u64
 pub const MAX_ROWS_PER_QUERY: u64 = 10_000u64

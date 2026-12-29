@@ -283,7 +283,8 @@ priv fn handle_request(
         let st = store.stats()
         let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
         let ro_flag = if config.readonly_replica { "true" } else { "false" }
-        let j = "{\"ok\":true,\"version\":\"${rowproto.BLOODROW_VERSION}\",\"node\":\"${rowproto.json_escape(config.node_name)}\",\"tls\":${tls_flag},\"readonly_replica\":${ro_flag},\"databases\":${st.databases},\"queries_total\":${st.queries_total},\"writes_total\":${st.writes_total},\"snapshots_total\":${st.snapshots_total},\"replications_total\":${st.replications_total},\"b4_uploads_total\":${st.b4_uploads_total},\"cluster_nodes\":${st.cluster_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes},\"pool_hits\":${st.pool_hits},\"pool_misses\":${st.pool_misses}}\n"
+        let d1_flag = if config.d1_compat { "true" } else { "false" }
+        let j = "{\"ok\":true,\"version\":\"${rowproto.BLOODROW_VERSION}\",\"node\":\"${rowproto.json_escape(config.node_name)}\",\"tls\":${tls_flag},\"d1_compat\":${d1_flag},\"readonly_replica\":${ro_flag},\"databases\":${st.databases},\"queries_total\":${st.queries_total},\"writes_total\":${st.writes_total},\"snapshots_total\":${st.snapshots_total},\"replications_total\":${st.replications_total},\"b4_uploads_total\":${st.b4_uploads_total},\"cluster_nodes\":${st.cluster_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes},\"pool_hits\":${st.pool_hits},\"pool_misses\":${st.pool_misses}}\n"
         return json_resp("200 OK", j)
     }
 
@@ -296,9 +297,19 @@ priv fn handle_request(
 
     // 2. Bearer token authentication & per-database tenant ACL grant.
     let .Some(grant) = check_bearer_auth(config.tokens, auth_hdr) else {
+        if config.d1_compat && rowproto.parse_d1_route(path).is_some() {
+            return d1_err_resp("401 Unauthorized", 10000u32, "Authentication error: missing or invalid Bearer token.")
+        }
         return err_resp("401 Unauthorized", "unauthorized", "Missing or invalid Bearer token.")
     }
     let token_ro = grant.readonly
+
+    // 2b. Optional Cloudflare D1 v4 REST compatibility routes (enabled via `--d1-compat`).
+    if config.d1_compat {
+        if rowproto.parse_d1_route(path) is .Some(d1_route) {
+            return handle_d1_compat(mut store, config, grant, d1_route, http_req, body)
+        }
+    }
 
     // 3. Database collection: GET/POST /v1/databases
     if path == "/v1/databases" || path == "/v1/databases/" {
@@ -523,7 +534,8 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128u64)
     let scheme = if tls_enabled { "https" } else { "http" }
     let mtls_tag = if !peer_ca_pem.is_empty() { " peer_mtls=1.3" } else { "" }
-    std.sys.Stdio.eprintln("bloodrow ${rowproto.BLOODROW_VERSION} listening on ${scheme}://${config.bind_host}:${config.bind_port} node=${config.node_name} bloodpact=${config.bloodpact_addrs.len()} b4=${if config.b4_endpoint.is_empty() { "local" } else { config.b4_endpoint }}${mtls_tag}")
+    let d1_tag = if config.d1_compat { " d1_compat=v4" } else { "" }
+    std.sys.Stdio.eprintln("bloodrow ${rowproto.BLOODROW_VERSION} listening on ${scheme}://${config.bind_host}:${config.bind_port} node=${config.node_name} bloodpact=${config.bloodpact_addrs.len()} b4=${if config.b4_endpoint.is_empty() { "local" } else { config.b4_endpoint }}${mtls_tag}${d1_tag}")
 
     while true {
         events.clear()
@@ -651,7 +663,8 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
                         let target = parts[1].split("?")[0]
                         let keep_alive = ascii_lower(header_val(hstr, "connection")) != "close"
                         let auth_hdr = header_val(hstr, "authorization")
-                        let bm_hdr = header_val(hstr, "x-bloodrow-bookmark")
+                        let bm_hdr_raw = header_val(hstr, "x-bloodrow-bookmark")
+                        let bm_hdr = if !bm_hdr_raw.is_empty() { bm_hdr_raw } else { header_val(hstr, "x-d1-bookmark") }
                         let hop_hdr = header_val(hstr, "x-bloodrow-hop")
                         let ctok_hdr = header_val(hstr, "x-bloodrow-cluster-token")
                         let tp_hdr = header_val(hstr, "traceparent")
