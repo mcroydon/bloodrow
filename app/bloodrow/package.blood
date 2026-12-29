@@ -1,0 +1,19 @@
+/// `bloodrow` CLI (`db`, `query`, `migrate`, `snapshot`), server (`bloodrow server`),
+/// and live cluster TUI dashboard (`bloodrow --top`).
+Package {
+    name: "bloodrow"
+    version: "0.1.0"
+    src: "."
+    entry: "bloodrow.main"
+    ffi: .Some { value: Ffi {} }
+    deps: [
+        Dep { name: "proto", caps: [] }
+        Dep { name: "config", caps: [.Fs] }
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+}

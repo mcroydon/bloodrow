@@ -1,0 +1,12 @@
+/// Multi-format configuration loader (`.toml`, `.yml`/`.yaml`, `.json`) for `bloodrow`.
+Package {
+    name: "config"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

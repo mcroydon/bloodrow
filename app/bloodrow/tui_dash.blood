@@ -1,0 +1,239 @@
+/// Live cluster TUI dashboard (`bloodrow --top --target 127.0.0.1:8200`) built on Blood `tui` + `ui.tokens`.
+namespace bloodrow;
+
+priv const TOP_POLL_NS: u64 = 500_000_000u64
+priv const KEY_Q: u32 = 113u32
+priv const KEY_UPPER_Q: u32 = 81u32
+priv const KEY_C: u32 = 99u32
+priv const KEY_R: u32 = 114u32
+
+@derive(Copy)
+pub enum TopMsg {
+    Noop
+}
+
+pub struct TopState {
+    pub target: str
+    pub connected: bool
+    pub version: str
+    pub node: str
+    pub tls_enabled: bool
+    pub readonly_replica: bool
+    pub databases: u64
+    pub queries_total: u64
+    pub writes_total: u64
+    pub snapshots_total: u64
+    pub replications_total: u64
+    pub b4_uploads_total: u64
+    pub cluster_nodes: u64
+    pub bloodpact_nodes: u64
+    pub notice: str
+}
+
+pub fn TopState.new(target: str) -> TopState {
+    TopState {
+        target: target.clone(),
+        connected: false,
+        version: "-",
+        node: "-",
+        tls_enabled: false,
+        readonly_replica: false,
+        databases: 0u64,
+        queries_total: 0u64,
+        writes_total: 0u64,
+        snapshots_total: 0u64,
+        replications_total: 0u64,
+        b4_uploads_total: 0u64,
+        cluster_nodes: 0u64,
+        bloodpact_nodes: 0u64,
+        notice: "live (500ms refresh) — q quit, r refresh",
+    }
+}
+
+pub fn TopState.apply_stats_json(mut st: TopState, json_text: str) {
+    let raw = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(raw)
+    let ok = try {
+        if !(cur.kind()? is .Object) { return }
+        while cur.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            let vk = f.value.kind()?
+            if k == "version" && (vk is .Str) { st.version = f.value.as_str()? }
+            else if k == "node" && (vk is .Str) { st.node = f.value.as_str()? }
+            else if k == "tls" && (vk is .Bool) { st.tls_enabled = f.value.as_bool()? }
+            else if k == "readonly_replica" && (vk is .Bool) { st.readonly_replica = f.value.as_bool()? }
+            else if k == "databases" && (vk is .Number) { st.databases = f.value.as_i64()?.to_u64() }
+            else if k == "queries_total" && (vk is .Number) { st.queries_total = f.value.as_i64()?.to_u64() }
+            else if k == "writes_total" && (vk is .Number) { st.writes_total = f.value.as_i64()?.to_u64() }
+            else if k == "snapshots_total" && (vk is .Number) { st.snapshots_total = f.value.as_i64()?.to_u64() }
+            else if k == "replications_total" && (vk is .Number) { st.replications_total = f.value.as_i64()?.to_u64() }
+            else if k == "b4_uploads_total" && (vk is .Number) { st.b4_uploads_total = f.value.as_i64()?.to_u64() }
+            else if k == "cluster_nodes" && (vk is .Number) { st.cluster_nodes = f.value.as_i64()?.to_u64() }
+            else if k == "bloodpact_nodes" && (vk is .Number) { st.bloodpact_nodes = f.value.as_i64()?.to_u64() }
+        }
+        true
+    } catch {
+        e => { st.notice = "stats JSON err at byte ${e.at}"; false }
+    }
+    if ok { st.connected = true }
+}
+
+priv fn poll_stats(mut st: TopState, host: str, port: u16) needs { std.sys.Net } {
+    let addr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch { std.Malformed { .. } => { st.connected = false; return } }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 300_000_000i64 }))? } catch {
+        std.sys.IoError { .. } => { st.connected = false; st.notice = "reconnecting..."; return }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let req = "GET /_bloodrow/stats HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n"
+    let sent = try { std.sys.Net.send(fd, std.bytes.of_str(req))?; true } catch { std.sys.IoError { .. } => false }
+    if !sent { st.connected = false; return }
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    while true {
+        let n = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 || rx.len() > 16384u64 { break }
+    }
+    let view = rx.view_of()
+    let body_start: Option<u64> = if view.len() >= 4u64 {
+        for i in 0u64..(view.len() - 3u64) {
+            if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 { break .Some(i + 4u64) }
+        } else { .None }
+    } else { .None }
+    match body_start {
+        .Some(off) => {
+            st.apply_stats_json(std.text.from_utf8_lossy(view[off..view.len()]))
+            st.notice = "live (500ms refresh) — q quit, r refresh"
+        }
+        .None => { st.connected = false; st.notice = "bad response" }
+    }
+}
+
+priv fn draw_kpi(mut v: tui.View<TopMsg>, label: str, value: str, fg: ui.tokens.PackedColor) {
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill }) { mut v =>
+        v.text(label, tui.TextOptions { foreground: th.quiet.foreground })
+        v.text(value, tui.TextOptions { foreground: fg, bold: true })
+    }
+}
+
+pub fn draw_bloodrow_dashboard(st: TopState, mut v: tui.View<TopMsg>) {
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: 1u8, padding: tui.Insets.xy(1u8, 0u8) }) { mut v =>
+        v.row(tui.Box { width: .Fill, border: .Rounded, padding: tui.Insets.xy(1u8, 0u8), justify: .SpaceBetween }) { mut v =>
+            v.row(tui.Box { gap: 2u8 }) { mut v =>
+                v.text("bloodrow --top", tui.TextOptions { foreground: th.title.foreground, bold: true })
+                v.text_untrusted("v${st.version}", tui.TextOptions { foreground: th.quiet.foreground })
+                let role = if st.readonly_replica { "REPLICA (${st.node})" } else { "PRIMARY (${st.node})" }
+                v.text(role, tui.TextOptions { foreground: th.accent.foreground, bold: true })
+                if st.tls_enabled { v.text("TLS 1.3", tui.TextOptions { foreground: th.ok.foreground, bold: true }) }
+            }
+            v.row(tui.Box { gap: 2u8 }) { mut v =>
+                v.text_untrusted(st.target, tui.TextOptions { foreground: th.accent.foreground })
+                if st.connected { v.text("ONLINE", tui.TextOptions { foreground: th.ok.foreground, bold: true }) }
+                else { v.text("OFFLINE", tui.TextOptions { foreground: th.danger.foreground, bold: true }) }
+            }
+        }
+
+        v.col(tui.Box { width: .Fill, border: .Rounded, padding: tui.Insets.xy(1u8, 0u8), gap: 1u8 }) { mut v =>
+            v.row(tui.Box { width: .Fill, gap: 2u8 }) { mut v =>
+                draw_kpi(mut v, "DATABASES", "${st.databases}", th.accent.foreground)
+                draw_kpi(mut v, "QUERIES", "${st.queries_total}", th.text.foreground)
+                draw_kpi(mut v, "WRITES", "${st.writes_total}", th.ok.foreground)
+                draw_kpi(mut v, "SNAPSHOTS", "${st.snapshots_total}", th.accent.foreground)
+                draw_kpi(mut v, "B4 BACKUPS", "${st.b4_uploads_total}", th.ok.foreground)
+            }
+        }
+
+        v.col(tui.Box { width: .Fill, height: .Fill, border: .Rounded, padding: tui.Insets.xy(1u8, 0u8), gap: 1u8 }) { mut v =>
+            v.text("ENGINE & DISTRIBUTED TOPOLOGY", tui.TextOptions { foreground: th.title.foreground, bold: true })
+            v.text("Storage Engine: Pure-Blood bsqlite (SQLite 3 format, zero FFI, SipHash hardened)", tui.TextOptions { foreground: th.text.foreground })
+            let repl = if st.bloodpact_nodes == 0u64 {
+                "Replication: Standalone native local mode (0 sockets)"
+            } else {
+                "Replication: bloodpact Multi-VSR+PAR (${st.bloodpact_nodes} nodes, ${st.replications_total} ops synced, ${st.cluster_nodes} HRW peers)"
+            }
+            v.text(repl, tui.TextOptions { foreground: th.accent.foreground })
+            v.text(st.notice, tui.TextOptions { foreground: th.quiet.foreground })
+        }
+    }
+}
+
+pub fn run_top_dashboard(host: str, port: u16) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+} {
+    let run_cfg = tui.RunConfig { alt_screen: true, mouse: false, kitty: true, probes: true, tick_ms: 500u64, title: "bloodrow --top" }
+    let host_term = tui.open_host(run_cfg)
+    if !host_term.is_tty() {
+        let _ = host_term.close()
+        std.sys.Stdio.eprintln("bloodrow --top: stdout/stdin is not an interactive terminal (TTY)")
+        return 1u8
+    }
+    defer { let _ = host_term.close() }
+
+    let wch = terminal.WakeChannel.open()
+    defer { wch.close() }
+    if !wch.is_open() { std.sys.Stdio.eprintln("bloodrow --top: failed to open terminal wake channel"); return 1u8 }
+
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<TopMsg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, run_cfg)
+    rt.note_host_size(host_term.size())
+
+    let st = TopState.new("${host}:${port}")
+    poll_stats(mut st, host, port)
+    let now_ns = std.sys.Clock.now()
+    let next_poll_ns = now_ns + TOP_POLL_NS
+    let _ = rt.render(now_ns) { mut v => draw_bloodrow_dashboard(st, mut v) }
+    let _ = rt.flush(mut host_term)
+
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let events: Vec<terminal.Event> = []
+    let running = true
+    while running {
+        let deadline = rt.keys.wait_deadline(next_poll_ns)
+        let wait_until = if deadline < next_poll_ns { deadline } else { next_poll_ns }
+        let n = rt.poll_host(mut host_term, wch, wait_until, mut scratch)
+        let step_now = std.sys.Clock.now()
+        let need_redraw = false
+        let need_refresh = false
+        if n > 0i32 {
+            events.clear()
+            rt.step_host_bytes(scratch[0..n.to_u64()], host_term.last_read_was_report(), step_now, mut events)
+            for i in 0u64..events.len() {
+                match events[i] {
+                    .Resize { cols, rows, width: _, height: _, inband: _ } => { rt.resize(cols.to_u16(), rows.to_u16()); need_redraw = true }
+                    .Key { code, mods, kind, key: _, us_key: _ } => {
+                        if kind == terminal.KEY_RELEASE { continue }
+                        let is_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+                        if code == KEY_Q || code == KEY_UPPER_Q || code == terminal.KEY_ESCAPE || (is_ctrl && code == KEY_C) { running = false; break }
+                        else if code == KEY_R { need_refresh = true }
+                    }
+                    _ => ()
+                }
+            }
+        } else if n < 0i32 { running = false }
+        let after_now = std.sys.Clock.now()
+        if running && (need_refresh || after_now >= next_poll_ns) {
+            poll_stats(mut st, host, port)
+            next_poll_ns = after_now + TOP_POLL_NS
+            need_redraw = true
+        }
+        if running && need_redraw {
+            rt.note_host_size(host_term.size())
+            let _ = rt.render(after_now) { mut v => draw_bloodrow_dashboard(st, mut v) }
+            let _ = rt.flush(mut host_term)
+        }
+    }
+    0u8
+}
+
+test "bloodrow --top parses /_bloodrow/stats JSON and renders cleanly via tui.TestApp" {
+    let st = TopState.new("127.0.0.1:8200")
+    st.apply_stats_json("{\"ok\":true,\"version\":\"0.1.0\",\"node\":\"br0\",\"tls\":true,\"readonly_replica\":false,\"databases\":4,\"queries_total\":1250,\"writes_total\":310,\"snapshots_total\":6,\"replications_total\":310,\"b4_uploads_total\":6,\"cluster_nodes\":3,\"bloodpact_nodes\":3}")
+    assert st.connected && st.tls_enabled && st.databases == 4u64 && st.b4_uploads_total == 6u64
+    let app = tui.TestApp.new<TopMsg>(100u16, 22u16)
+    let _ = app.draw { mut v => draw_bloodrow_dashboard(st, mut v) }
+    assert app.contains("bloodrow --top")
+    assert app.contains("TLS 1.3")
+    assert app.contains("1250")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+}

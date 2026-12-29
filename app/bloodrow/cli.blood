@@ -1,0 +1,175 @@
+/// Built-in HTTP/JSON CLI client for `bloodrow` (`db`, `query`, `migrate`, `snapshot`).
+namespace bloodrow;
+
+priv struct CliOpts {
+    host: str
+    port: u16
+    token: str
+}
+
+priv fn strip_scheme(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("http://") {
+        let b = std.bytes.of_str(t)
+        return std.text.from_utf8_lossy(b[7u64..b.len()])
+    }
+    t
+}
+
+priv fn parse_cli(args: Vec<str>, start_idx: u64) -> (CliOpts, Vec<str>) needs { std.sys.Env } {
+    let ep = std.sys.Env.var("BLOODROW_ENDPOINT") ?? "127.0.0.1:8200"
+    let tok = std.sys.Env.var("BLOODROW_TOKEN") ?? ""
+    let pos: Vec<str> = []
+    let i = start_idx
+    while i < args.len() {
+        if (args[i] == "--endpoint" || args[i] == "-e") && i + 1u64 < args.len() {
+            ep = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if (args[i] == "--token" || args[i] == "-t") && i + 1u64 < args.len() {
+            tok = args[i + 1u64].clone()
+            i = i + 2u64
+        } else {
+            pos.push(args[i].clone())
+            i = i + 1u64
+        }
+    }
+    let (h, p) = match parse_host_port(strip_scheme(ep)) {
+        .Some((hh, pp)) => (hh, pp)
+        .None => ("127.0.0.1", 8200u16)
+    }
+    (CliOpts { host: h, port: p, token: tok }, pos)
+}
+
+priv fn api_call(opts: CliOpts, method: str, path: str, body: [u8]) -> Option<(u16, str)> needs { std.sys.Net } {
+    let addr = try { std.sys.SocketAddr.parse_ip(opts.host, opts.port)? } catch { std.Malformed { .. } => return .None }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))? } catch { std.sys.IoError { .. } => return .None }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let auth = if opts.token.is_empty() { "" } else { "Authorization: Bearer ${opts.token}\r\n" }
+    let head = "${method} ${path} HTTP/1.1\r\nHost: ${opts.host}:${opts.port}\r\n${auth}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let sent = try {
+        std.sys.Net.send(fd, std.bytes.of_str(head))?
+        if !body.is_empty() { std.sys.Net.send(fd, body)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !sent { return .None }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let n = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 { break }
+    }
+    let view = rx.view_of()
+    let hend_opt: Option<u64> = if view.len() >= 4u64 {
+        for i in 0u64..(view.len() - 3u64) {
+            if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 { break .Some(i + 4u64) }
+        } else { .None }
+    } else { .None }
+    let .Some(hend) = hend_opt else { return .None }
+    let lines = std.text.from_utf8_lossy(view[0u64..hend]).split("\r\n")
+    let parts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
+    if parts.len() < 2u64 { return .None }
+    let status = (try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }).to_u16()
+    .Some((status, std.text.from_utf8_lossy(view[hend..view.len()])))
+}
+
+priv fn run_cli_db(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodrow db <create|list|drop|info> [name] [--endpoint host:port]")
+        return 2u8
+    }
+    let action = args[1]
+    let (opts, pos) = parse_cli(args, 2u64)
+    let empty: [u8; 0] = []
+    if action == "list" {
+        match api_call(opts, "GET", "/v1/databases", empty) {
+            .Some((st, body)) => { out_ln(body.trim()); if st == 200u16 { 0u8 } else { 1u8 } }
+            .None => { std.sys.Stdio.eprintln("bloodrow db list: connection failed"); 1u8 }
+        }
+    } else if action == "create" && !pos.is_empty() {
+        let j = "{\"name\":\"${proto.json_escape(pos[0])}\"}"
+        match api_call(opts, "POST", "/v1/databases", std.bytes.of_str(j)) {
+            .Some((st, body)) => { out_ln(body.trim()); if st >= 200u16 && st < 300u16 { 0u8 } else { 1u8 } }
+            .None => { std.sys.Stdio.eprintln("bloodrow db create: connection failed"); 1u8 }
+        }
+    } else if action == "drop" && !pos.is_empty() {
+        match api_call(opts, "DELETE", "/v1/databases/${pos[0]}", empty) {
+            .Some((st, body)) => { out_ln(body.trim()); if st == 200u16 { 0u8 } else { 1u8 } }
+            .None => { std.sys.Stdio.eprintln("bloodrow db drop: connection failed"); 1u8 }
+        }
+    } else if action == "info" && !pos.is_empty() {
+        match api_call(opts, "GET", "/v1/databases/${pos[0]}", empty) {
+            .Some((st, body)) => { out_ln(body.trim()); if st == 200u16 { 0u8 } else { 1u8 } }
+            .None => { std.sys.Stdio.eprintln("bloodrow db info: connection failed"); 1u8 }
+        }
+    } else {
+        std.sys.Stdio.eprintln("usage: bloodrow db <create|list|drop|info> [name]")
+        2u8
+    }
+}
+
+priv fn run_cli_query(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let (opts, pos) = parse_cli(args, 1u64)
+    if pos.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodrow query <db> <sql> [--endpoint host:port]")
+        return 2u8
+    }
+    let j = "{\"sql\":\"${proto.json_escape(pos[1])}\",\"params\":[]}"
+    match api_call(opts, "POST", "/v1/databases/${pos[0]}/query", std.bytes.of_str(j)) {
+        .Some((st, body)) => { out_ln(body.trim()); if st == 200u16 { 0u8 } else { 1u8 } }
+        .None => { std.sys.Stdio.eprintln("bloodrow query: connection failed"); 1u8 }
+    }
+}
+
+priv fn run_cli_migrate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let (opts, pos) = parse_cli(args, 1u64)
+    if pos.len() < 3u64 {
+        std.sys.Stdio.eprintln("usage: bloodrow migrate <db> <name> <sql-or-@file.sql> [--endpoint host:port]")
+        return 2u8
+    }
+    let sql = if pos[2].starts_with("@") {
+        let b = std.bytes.of_str(pos[2])
+        let fpath = std.text.from_utf8_lossy(b[1u64..b.len()])
+        let raw = try { std.sys.Fs.read(fpath)? } catch { err => { std.sys.Stdio.eprintln("bloodrow migrate: cannot read '${fpath}': ${err.kind}"); return 1u8 } }
+        std.text.from_utf8_lossy(raw)
+    } else {
+        pos[2].clone()
+    }
+    let j = "{\"name\":\"${proto.json_escape(pos[1])}\",\"sql\":\"${proto.json_escape(sql)}\"}"
+    match api_call(opts, "POST", "/v1/databases/${pos[0]}/migrate", std.bytes.of_str(j)) {
+        .Some((st, body)) => { out_ln(body.trim()); if st == 200u16 { 0u8 } else { 1u8 } }
+        .None => { std.sys.Stdio.eprintln("bloodrow migrate: connection failed"); 1u8 }
+    }
+}
+
+priv fn run_cli_snapshot(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodrow snapshot <create|list|restore> <db> [snap_id]")
+        return 2u8
+    }
+    let action = args[1]
+    let (opts, pos) = parse_cli(args, 2u64)
+    let empty: [u8; 0] = []
+    if action == "list" && !pos.is_empty() {
+        match api_call(opts, "GET", "/v1/databases/${pos[0]}/snapshots", empty) {
+            .Some((st, body)) => { out_ln(body.trim()); if st == 200u16 { 0u8 } else { 1u8 } }
+            .None => { std.sys.Stdio.eprintln("bloodrow snapshot list: connection failed"); 1u8 }
+        }
+    } else if action == "create" && !pos.is_empty() {
+        let sid = if pos.len() > 1u64 { pos[1].clone() } else { "" }
+        let j = "{\"id\":\"${proto.json_escape(sid)}\"}"
+        match api_call(opts, "POST", "/v1/databases/${pos[0]}/snapshots", std.bytes.of_str(j)) {
+            .Some((st, body)) => { out_ln(body.trim()); if st >= 200u16 && st < 300u16 { 0u8 } else { 1u8 } }
+            .None => { std.sys.Stdio.eprintln("bloodrow snapshot create: connection failed"); 1u8 }
+        }
+    } else if action == "restore" && pos.len() >= 2u64 {
+        let j = "{\"snapshot_id\":\"${proto.json_escape(pos[1])}\"}"
+        match api_call(opts, "POST", "/v1/databases/${pos[0]}/restore", std.bytes.of_str(j)) {
+            .Some((st, body)) => { out_ln(body.trim()); if st == 200u16 { 0u8 } else { 1u8 } }
+            .None => { std.sys.Stdio.eprintln("bloodrow snapshot restore: connection failed"); 1u8 }
+        }
+    } else {
+        std.sys.Stdio.eprintln("usage: bloodrow snapshot <create|list|restore> <db> [snap_id]")
+        2u8
+    }
+}

@@ -1,0 +1,372 @@
+/// Multi-format configuration loader for `bloodrow` (`.toml`, `.yml`/`.yaml`, `.json`).
+namespace config;
+
+@derive(Copy, Eq)
+pub enum Format {
+    Toml
+    Yaml
+    Json
+}
+
+pub struct Error {
+    pub detail: str
+}
+
+pub struct ApiToken {
+    pub token: str
+    pub readonly: bool
+}
+
+pub struct Config {
+    pub bind_host: str
+    pub bind_port: u16
+    pub data_dir: str
+    pub node_name: str
+    pub advertise_addr: str
+    pub readonly_replica: bool
+    pub tls_cert: str
+    pub tls_key: str
+    pub cluster_nodes: Vec<str>
+    pub bloodpact_addrs: Vec<str>
+    pub bloodpact_token: str
+    pub b4_endpoint: str
+    pub b4_bucket: str
+    pub b4_access_key: str
+    pub b4_secret_key: str
+    pub snapshot_interval_ops: u64
+    pub tokens: Vec<ApiToken>
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        bind_host: "127.0.0.1",
+        bind_port: 8200u16,
+        data_dir: "./bloodrow_data",
+        node_name: "br0",
+        advertise_addr: "",
+        readonly_replica: false,
+        tls_cert: "",
+        tls_key: "",
+        cluster_nodes: [],
+        bloodpact_addrs: [],
+        bloodpact_token: "",
+        b4_endpoint: "",
+        b4_bucket: "bloodrow-snapshots",
+        b4_access_key: "b4admin",
+        b4_secret_key: "b4secret",
+        snapshot_interval_ops: 0u64,
+        tokens: [],
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn detect_format(path: str) -> Format fails { Error } {
+    let lower = to_ascii_lower(path)
+    if lower.ends_with(".toml") { return .Toml }
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") { return .Yaml }
+    if lower.ends_with(".json") { return .Json }
+    fail Error { detail: "unsupported config extension for '${path}' (expected .toml, .yml, .yaml, or .json)" }
+}
+
+pub fn load_file(path: str) -> Config needs { std.sys.Fs } fails { Error } {
+    let fmt = detect_format(path)?
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        err => fail Error { detail: "failed to read config '${path}': ${err.kind}" }
+    }
+    parse_config(std.text.from_utf8_lossy(raw), fmt)?
+}
+
+pub fn parse_config(text: str, format: Format) -> Config fails { Error } {
+    match format {
+        .Toml => parse_toml_config(text)?
+        .Yaml => parse_yaml_config(text)?
+        .Json => parse_json_config(text)?
+    }
+}
+
+priv fn parse_hp(raw: str) -> (str, u16) fails { Error } {
+    let b = std.bytes.of_str(raw.trim())
+    let col: Option<u64> = for i in 0u64..b.len() {
+        if b[i] == 58u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ci) = col else { fail Error { detail: "invalid host:port '${raw}'" } }
+    if ci == 0u64 || ci + 1u64 >= b.len() { fail Error { detail: "invalid host:port '${raw}'" } }
+    let h = std.text.from_utf8_lossy(b[0u64..ci])
+    let ps = std.text.from_utf8_lossy(b[(ci + 1u64)..b.len()])
+    let p = try { std.num.parse_u64(ps)? } catch {
+        std.Malformed { .. } => fail Error { detail: "invalid port in '${raw}'" }
+        std.Overflow { .. } => fail Error { detail: "port out of range in '${raw}'" }
+    }
+    if p == 0u64 || p > 65535u64 { fail Error { detail: "port out of range in '${raw}'" } }
+    (h, p.to_u16())
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() { return out }
+    let parts = raw.split(",")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+priv fn apply_str_kv(mut cfg: Config, key: str, val: str) fails { Error } {
+    if key == "listen" {
+        let (h, p) = parse_hp(val)?
+        cfg.bind_host = h
+        cfg.bind_port = p
+    } else if key == "bind_host" || key == "host" { cfg.bind_host = val.clone() }
+    else if key == "data_dir" || key == "data" { cfg.data_dir = val.clone() }
+    else if key == "node_name" || key == "name" { cfg.node_name = val.clone() }
+    else if key == "advertise" || key == "advertise_addr" { cfg.advertise_addr = val.clone() }
+    else if key == "tls_cert" { cfg.tls_cert = val.clone() }
+    else if key == "tls_key" { cfg.tls_key = val.clone() }
+    else if key == "nodes" || key == "cluster_nodes" { cfg.cluster_nodes = split_csv(val) }
+    else if key == "bloodpact" || key == "bloodpact_addrs" { cfg.bloodpact_addrs = split_csv(val) }
+    else if key == "bloodpact_token" { cfg.bloodpact_token = val.clone() }
+    else if key == "b4_endpoint" { cfg.b4_endpoint = val.clone() }
+    else if key == "b4_bucket" { cfg.b4_bucket = val.clone() }
+    else if key == "b4_access_key" { cfg.b4_access_key = val.clone() }
+    else if key == "b4_secret_key" { cfg.b4_secret_key = val.clone() }
+    else if key == "token" { cfg.tokens.push(ApiToken { token: val.clone(), readonly: false }) }
+    else { fail Error { detail: "unknown string config key '${key}'" } }
+}
+
+priv fn apply_int_kv(mut cfg: Config, key: str, v: i64) fails { Error } {
+    if key == "port" || key == "bind_port" {
+        if v <= 0i64 || v > 65535i64 { fail Error { detail: "invalid port ${v}" } }
+        cfg.bind_port = v.to_u16()
+    } else if key == "snapshot_interval_ops" {
+        if v < 0i64 { fail Error { detail: "invalid snapshot_interval_ops ${v}" } }
+        cfg.snapshot_interval_ops = v.to_u64()
+    } else {
+        fail Error { detail: "unknown integer config key '${key}'" }
+    }
+}
+
+priv fn apply_bool_kv(mut cfg: Config, key: str, v: bool) fails { Error } {
+    if key == "readonly_replica" || key == "readonly" { cfg.readonly_replica = v }
+    else { fail Error { detail: "unknown boolean config key '${key}'" } }
+}
+
+priv fn validate(cfg: Config) fails { Error } {
+    if !cfg.tls_cert.is_empty() && cfg.tls_key.is_empty() { fail Error { detail: "tls_cert requires tls_key" } }
+    if cfg.tls_cert.is_empty() && !cfg.tls_key.is_empty() { fail Error { detail: "tls_key requires tls_cert" } }
+    for i in 0u64..cfg.tokens.len() {
+        if cfg.tokens[i].token.is_empty() { fail Error { detail: "empty token at index ${i}" } }
+    }
+}
+
+priv fn apply_toml_entries(mut cfg: Config, entries: Vec<toml.Entry>) fails { Error } {
+    for i in 0u64..entries.len() {
+        let k = entries[i].key.clone()
+        match entries[i].value {
+            .Str { v } => apply_str_kv(mut cfg, k, v)?
+            .Int { v } => apply_int_kv(mut cfg, k, v)?
+            .Bool { v } => apply_bool_kv(mut cfg, k, v)?
+            .Array { items } => {
+                if k == "nodes" || k == "cluster_nodes" {
+                    let list: Vec<str> = []
+                    for j in 0u64..items.len() {
+                        match items[j] { .Str { v } => list.push(v.clone()), _ => fail Error { detail: "nodes items must be strings" } }
+                    }
+                    cfg.cluster_nodes = list
+                } else if k == "bloodpact" || k == "bloodpact_addrs" {
+                    let list: Vec<str> = []
+                    for j in 0u64..items.len() {
+                        match items[j] { .Str { v } => list.push(v.clone()), _ => fail Error { detail: "bloodpact items must be strings" } }
+                    }
+                    cfg.bloodpact_addrs = list
+                } else if k == "tokens" {
+                    for j in 0u64..items.len() {
+                        match items[j] {
+                            .Table { entries: te } => {
+                                let tok = ""
+                                let ro = false
+                                for m in 0u64..te.len() {
+                                    if te[m].key == "token" {
+                                        match te[m].value { .Str { v } => tok = v.clone(), _ => {} }
+                                    } else if te[m].key == "readonly" {
+                                        match te[m].value { .Bool { v } => ro = v, _ => {} }
+                                    }
+                                }
+                                cfg.tokens.push(ApiToken { token: tok, readonly: ro })
+                            }
+                            _ => fail Error { detail: "[[tokens]] entries must be tables" }
+                        }
+                    }
+                } else { fail Error { detail: "unknown TOML array '${k}'" } }
+            }
+            .Table { entries: sub } => {
+                if k == "server" || k == "cluster" || k == "replication" || k == "snapshots" {
+                    let sub_owned = sub.clone()
+                    apply_toml_entries(mut cfg, sub_owned)?
+                } else { fail Error { detail: "unknown TOML section '[${k}]'" } }
+            }
+            _ => fail Error { detail: "unsupported TOML value for '${k}'" }
+        }
+    }
+}
+
+priv fn parse_toml_config(text: str) -> Config fails { Error } {
+    let val = try { toml.parse(text)? } catch { e => fail Error { detail: "TOML parse error at ${e.line}:${e.col}" } }
+    let cfg = Config.default()
+    match val {
+        .Table { entries } => apply_toml_entries(mut cfg, entries)?
+        _ => fail Error { detail: "TOML root must be a table" }
+    }
+    validate(cfg)?
+    cfg
+}
+
+priv fn apply_yaml_mapping(mut cfg: Config, doc: yaml.Doc, node: yaml.NodeId) fails { Error } {
+    let skeys: [str; 14] = [
+        "listen", "bind_host", "data_dir", "node_name", "advertise",
+        "tls_cert", "tls_key", "bloodpact_token", "b4_endpoint", "b4_bucket",
+        "b4_access_key", "b4_secret_key", "token", "name",
+    ]
+    for k in skeys {
+        if doc.get(node, k) is .Some(nid) {
+            if doc.as_str(nid) is .Some(sv) { apply_str_kv(mut cfg, k, sv)? }
+        }
+    }
+    let ikeys: [str; 3] = ["port", "bind_port", "snapshot_interval_ops"]
+    for k in ikeys {
+        if doc.get(node, k) is .Some(nid) {
+            if doc.as_i64(nid) is .Some(iv) { apply_int_kv(mut cfg, k, iv)? }
+        }
+    }
+    let bkeys: [str; 2] = ["readonly_replica", "readonly"]
+    for k in bkeys {
+        if doc.get(node, k) is .Some(nid) {
+            if doc.as_bool(nid) is .Some(bv) { apply_bool_kv(mut cfg, k, bv)? }
+        }
+    }
+    if doc.get(node, "cluster_nodes") is .Some(nid) {
+        let list: Vec<str> = []
+        let idx = 0u64
+        while doc.at(nid, idx) is .Some(item) {
+            if doc.as_str(item) is .Some(sv) { list.push(sv) }
+            idx = idx + 1u64
+        }
+        if !list.is_empty() { cfg.cluster_nodes = list }
+    }
+    if doc.get(node, "bloodpact_addrs") is .Some(nid) {
+        let list: Vec<str> = []
+        let idx = 0u64
+        while doc.at(nid, idx) is .Some(item) {
+            if doc.as_str(item) is .Some(sv) { list.push(sv) }
+            idx = idx + 1u64
+        }
+        if !list.is_empty() { cfg.bloodpact_addrs = list }
+    }
+    if doc.get(node, "tokens") is .Some(tnid) {
+        let idx = 0u64
+        while doc.at(tnid, idx) is .Some(item) {
+            let tok = ""
+            let ro = false
+            if doc.get(item, "token") is .Some(v) { if doc.as_str(v) is .Some(s) { tok = s } }
+            if doc.get(item, "readonly") is .Some(v) { if doc.as_bool(v) is .Some(b) { ro = b } }
+            cfg.tokens.push(ApiToken { token: tok, readonly: ro })
+            idx = idx + 1u64
+        }
+    }
+}
+
+priv fn parse_yaml_config(text: str) -> Config fails { Error } {
+    let doc = try { yaml.parse(text)? } catch { e => fail Error { detail: "YAML parse error at ${e.line}:${e.col}" } }
+    let cfg = Config.default()
+    let .Some(root) = doc.root_id() else { validate(cfg)?; return cfg }
+    apply_yaml_mapping(mut cfg, doc, root)?
+    let secs: [str; 4] = ["server", "cluster", "replication", "snapshots"]
+    for s in secs {
+        if doc.get(root, s) is .Some(sec) { apply_yaml_mapping(mut cfg, doc, sec)? }
+    }
+    validate(cfg)?
+    cfg
+}
+
+priv fn apply_json_object(mut cfg: Config, mut cur: std.json.Cursor) fails { Error } {
+    let err_msg: Option<str> = .None
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_lossy(f.key_raw)
+            let vk = f.value.kind()?
+            match vk {
+                .Str => {
+                    let sv = f.value.as_str()?
+                    let _ = try { apply_str_kv(mut cfg, key, sv)?; true } catch { Error { detail } => { err_msg = .Some(detail); false } }
+                }
+                .Number => {
+                    let iv = f.value.as_i64()?
+                    let _ = try { apply_int_kv(mut cfg, key, iv)?; true } catch { Error { detail } => { err_msg = .Some(detail); false } }
+                }
+                .Bool => {
+                    let bv = f.value.as_bool()?
+                    let _ = try { apply_bool_kv(mut cfg, key, bv)?; true } catch { Error { detail } => { err_msg = .Some(detail); false } }
+                }
+                .Object => {
+                    if key == "server" || key == "cluster" || key == "replication" || key == "snapshots" {
+                        let sub = f.value
+                        let _ = try { apply_json_object(mut cfg, mut sub)?; true } catch { Error { detail } => { err_msg = .Some(detail); false } }
+                    }
+                }
+                .Array => {
+                    let arr = f.value
+                    if key == "nodes" || key == "cluster_nodes" {
+                        let list: Vec<str> = []
+                        while arr.next_elem()? is .Some(el) { if el.kind()? is .Str { list.push(el.as_str()?) } }
+                        cfg.cluster_nodes = list
+                    } else if key == "bloodpact" || key == "bloodpact_addrs" {
+                        let list: Vec<str> = []
+                        while arr.next_elem()? is .Some(el) { if el.kind()? is .Str { list.push(el.as_str()?) } }
+                        cfg.bloodpact_addrs = list
+                    } else if key == "tokens" {
+                        while arr.next_elem()? is .Some(el) {
+                            let el_c = el
+                            if el_c.kind()? is .Object {
+                                let tok = ""
+                                let ro = false
+                                while el_c.next_field()? is .Some(tf) {
+                                    let tk = std.text.from_utf8_lossy(tf.key_raw)
+                                    let tv = tf.value.kind()?
+                                    if tk == "token" && (tv is .Str) { tok = tf.value.as_str()? }
+                                    else if tk == "readonly" && (tv is .Bool) { ro = tf.value.as_bool()? }
+                                }
+                                cfg.tokens.push(ApiToken { token: tok, readonly: ro })
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if err_msg.is_some() { break }
+        }
+        true
+    } catch { e => fail Error { detail: "JSON parse error at byte ${e.at}" } }
+    if err_msg is .Some(m) { fail Error { detail: m } }
+}
+
+priv fn parse_json_config(text: str) -> Config fails { Error } {
+    let raw = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw)
+    let cfg = Config.default()
+    let is_obj = try { cur.kind()? is .Object } catch { e => fail Error { detail: "JSON parse error at byte ${e.at}" } }
+    if !is_obj { fail Error { detail: "JSON config root must be an object" } }
+    apply_json_object(mut cfg, mut cur)?
+    validate(cfg)?
+    cfg
+}

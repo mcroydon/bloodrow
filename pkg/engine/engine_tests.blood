@@ -1,0 +1,59 @@
+namespace engine;
+
+test "engine: Config.local defaults to zero-network native embedded mode" {
+    let cfg = Config.local("/tmp/br_local")
+    assert cfg.data_dir == "/tmp/br_local"
+    assert cfg.node_name == "local"
+    assert !cfg.readonly_replica
+    assert cfg.cluster_nodes.is_empty()
+    assert cfg.bloodpact_addrs.is_empty()
+    assert cfg.b4_endpoint.is_empty()
+}
+
+test "engine: SqlVal <-> bsqlite.OwnedVal lossless round-trip across all 5 SQLite storage classes" {
+    let input: Vec<proto.SqlVal> = [
+        .Null,
+        .Int(-42i64),
+        .Real(3.125),
+        .Text("hello bloodrow"),
+        .Blob([0x00u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]),
+    ]
+    let vals = to_bsqlite_params(input)
+    assert vals.len() == 5u64
+    assert from_bsqlite_val(vals[0]) is .Null
+    match from_bsqlite_val(vals[1]) {
+        .Int(n) => assert n == -42i64
+        _ => assert false
+    }
+    match from_bsqlite_val(vals[2]) {
+        .Real(f) => assert f == 3.125
+        _ => assert false
+    }
+    match from_bsqlite_val(vals[3]) {
+        .Text(s) => assert s == "hello bloodrow"
+        _ => assert false
+    }
+    match from_bsqlite_val(vals[4]) {
+        .Blob(b) => assert b.len() == 5u64 && b[1] == 0xdeu8 && b[4] == 0xefu8
+        _ => assert false
+    }
+}
+
+test "engine: sync JSON extraction and host:port address parsing" {
+    let j = "{\"found\":true,\"value\":\"17\",\"leader\":\"127.0.0.1:8102\"}"
+    assert extract_json_bool_field(j, "found")
+    assert !extract_json_bool_field(j, "missing")
+    match extract_json_str_field(j, "value") {
+        .Some(v) => assert v == "17"
+        .None => assert false
+    }
+    match extract_json_str_field(j, "leader") {
+        .Some(l) => assert l == "127.0.0.1:8102"
+        .None => assert false
+    }
+    match parse_hp_addr("127.0.0.1:9000") {
+        .Some((h, p)) => assert h == "127.0.0.1" && p == 9000u16
+        .None => assert false
+    }
+    assert parse_hp_addr("invalid") is .None
+}

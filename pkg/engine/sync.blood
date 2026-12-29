@@ -1,0 +1,366 @@
+/// Distributed replication & snapshot transport helpers for `bloodrow`:
+/// - `bloodpact` Multi-VSR + PAR CAS-fenced per-DB sequence & replicated write log
+/// - `b4` S3/R2 SigV4-signed `.sqlite` snapshot upload & download (4+2 RS durability & fast hydration)
+/// - Peer write-forwarding HTTP client (when a write hits a non-primary HRW node)
+namespace engine;
+
+priv fn parse_hp_addr(addr: str) -> Option<(str, u16)> {
+    let clean = addr.trim()
+    let s = if clean.starts_with("http://") {
+        let b = std.bytes.of_str(clean)
+        std.text.from_utf8_lossy(b[7u64..b.len()])
+    } else {
+        clean
+    }
+    let b = std.bytes.of_str(s)
+    let col: Option<u64> = for i in 0u64..b.len() {
+        if b[i] == 58u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ci) = col else { return .None }
+    if ci == 0u64 || ci + 1u64 >= b.len() { return .None }
+    let h = std.text.from_utf8_lossy(b[0u64..ci])
+    let ps = std.text.from_utf8_lossy(b[(ci + 1u64)..b.len()])
+    let p = try { std.num.parse_u64(ps)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if p == 0u64 || p > 65535u64 { return .None }
+    .Some((h, p.to_u16()))
+}
+
+priv struct HttpReq {
+    addr: str
+    method: str
+    path: str
+    headers: str
+}
+
+priv fn http_exchange(req: HttpReq, body: [u8]) -> Option<(u16, Vec<u8>)> needs { std.sys.Net } {
+    let .Some((host, port)) = parse_hp_addr(req.addr) else { return .None }
+    let saddr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch { std.Malformed { .. } => return .None }
+    let fd = try { std.sys.Net.connect(saddr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))? } catch { std.sys.IoError { .. } => return .None }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let head = "${req.method} ${req.path} HTTP/1.1\r\nHost: ${host}:${port}\r\n${req.headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let sent = try {
+        std.sys.Net.send(fd, std.bytes.of_str(head))?
+        if !body.is_empty() { std.sys.Net.send(fd, body)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !sent { return .None }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let n = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 || rx.len() > 33_554_432u64 { break }
+    }
+    let view = rx.view_of()
+    let hend_opt: Option<u64> = if view.len() >= 4u64 {
+        for i in 0u64..(view.len() - 3u64) {
+            if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+                break .Some(i + 4u64)
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(hend) = hend_opt else { return .None }
+    let hstr = std.text.from_utf8_lossy(view[0u64..hend])
+    let lines = hstr.split("\r\n")
+    let parts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
+    if parts.len() < 2u64 { return .None }
+    let status = (try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }).to_u16()
+    let out: Vec<u8> = Vec.with_capacity(view.len() - hend)
+    for bi in hend..view.len() { out.push(view[bi]) }
+    .Some((status, out))
+}
+
+// ---------------------------------------------------------------------------
+// `bloodpact` Multi-VSR + PAR CAS-Fenced Replication Client
+// ---------------------------------------------------------------------------
+
+priv fn bp_request(addrs: Vec<str>, token: str, method: str, path: str, body: [u8]) -> Option<(u16, str)> needs { std.sys.Net } {
+    if addrs.is_empty() { return .None }
+    let hdr = if token.is_empty() { "" } else { "X-Cluster-Token: ${token}\r\n" }
+    for i in 0u64..addrs.len() {
+        match http_exchange(HttpReq { addr: addrs[i].clone(), method: method.clone(), path: path.clone(), headers: hdr.clone() }, body) {
+            .Some((code, rbody)) => {
+                if code == 200u16 {
+                    return .Some((code, std.text.from_utf8_lossy(rbody)))
+                }
+                if code == 409u16 {
+                    // Follow leader_http hint from bloodpact NotLeader reply!
+                    let jtxt = std.text.from_utf8_lossy(rbody)
+                    match extract_json_str_field(jtxt, "leader_http") {
+                        .Some(laddr) => {
+                            if !laddr.is_empty() {
+                                match http_exchange(HttpReq { addr: laddr.clone(), method: method.clone(), path: path.clone(), headers: hdr.clone() }, body) {
+                                    .Some((c2, b2)) => if c2 == 200u16 { return .Some((c2, std.text.from_utf8_lossy(b2))) }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn extract_json_str_field(json_text: str, field: str) -> Option<str> {
+    let raw = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(raw)
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        while cur.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            if k == field {
+                if f.value.kind()? is .Str {
+                    return .Some(f.value.as_str()?)
+                }
+                return .None
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn extract_json_bool_field(json_text: str, field: str) -> bool {
+    let raw = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(raw)
+    try {
+        if !(cur.kind()? is .Object) { return false }
+        while cur.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            if k == field && (f.value.kind()? is .Bool) {
+                return f.value.as_bool()?
+            }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Fetches the authoritative committed sequence number for `db` from `bloodpact`.
+priv fn bp_get_seq(addrs: Vec<str>, token: str, db: str) -> Option<u64> needs { std.sys.Net } {
+    let empty: [u8; 0] = []
+    match bp_request(addrs, token, "GET", "/v1/kv/br_seq_${db}", empty) {
+        .Some((_, body)) => {
+            if !extract_json_bool_field(body, "found") { return .Some(0u64) }
+            match extract_json_str_field(body, "value") {
+                .Some(sv) => try { .Some(std.num.parse_u64(sv)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                .None => .Some(0u64)
+            }
+        }
+        .None => .None
+    }
+}
+
+/// CAS-fences the next sequence `expected_prev -> expected_prev + 1` in `bloodpact` and writes
+/// the replicated log entry `br_log_<db>_<new_seq>` before acknowledging the client!
+priv fn bp_append_replicated_op(
+    addrs: Vec<str>,
+    token: str,
+    db: str,
+    expected_prev: u64,
+    op_json: str,
+) -> Option<u64> needs { std.sys.Net } {
+    if addrs.is_empty() { return .Some(expected_prev + 1u64) }
+    let next_seq = expected_prev + 1u64
+    // Write log payload first (idempotent for next_seq), then atomically CAS-advance br_seq_<db>!
+    let put_res = bp_request(addrs, token, "PUT", "/v1/kv/br_log_${db}_${next_seq}", std.bytes.of_str(op_json))
+    if put_res.is_none() { return .None }
+
+    let cas_path = if expected_prev == 0u64 {
+        "/v1/cas/br_seq_${db}"
+    } else {
+        "/v1/cas/br_seq_${db}?expected=${expected_prev}"
+    }
+    match bp_request(addrs, token, "POST", cas_path, std.bytes.of_str("${next_seq}")) {
+        .Some((_, body)) => {
+            if extract_json_bool_field(body, "swapped") {
+                .Some(next_seq)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Reads replicated log entry `seq` for `db` from `bloodpact`.
+priv fn bp_get_log_entry(addrs: Vec<str>, token: str, db: str, seq: u64) -> Option<str> needs { std.sys.Net } {
+    let empty: [u8; 0] = []
+    match bp_request(addrs, token, "GET", "/v1/kv/br_log_${db}_${seq}", empty) {
+        .Some((_, body)) => {
+            if !extract_json_bool_field(body, "found") { return .None }
+            extract_json_str_field(body, "value")
+        }
+        .None => .None
+    }
+}
+
+/// Records the latest `b4` snapshot ID & seq for `db` in `bloodpact` for fast replica hydration.
+priv fn bp_record_latest_snapshot(addrs: Vec<str>, token: str, db: str, snap_id: str, seq: u64) needs { std.sys.Net } {
+    if addrs.is_empty() { return }
+    let val = "${seq}:${snap_id}"
+    let _ = bp_request(addrs, token, "PUT", "/v1/kv/br_snap_${db}", std.bytes.of_str(val))
+}
+
+/// Reads the latest `b4` snapshot `(seq, snap_id)` recorded in `bloodpact` for `db`.
+priv fn bp_get_latest_snapshot(addrs: Vec<str>, token: str, db: str) -> Option<(u64, str)> needs { std.sys.Net } {
+    let empty: [u8; 0] = []
+    match bp_request(addrs, token, "GET", "/v1/kv/br_snap_${db}", empty) {
+        .Some((_, body)) => {
+            if !extract_json_bool_field(body, "found") { return .None }
+            let .Some(v) = extract_json_str_field(body, "value") else { return .None }
+            let vb = std.bytes.of_str(v)
+            let col: Option<u64> = for i in 0u64..vb.len() {
+                if vb[i] == 58u8 { break .Some(i) }
+            } else {
+                .None
+            }
+            let .Some(ci) = col else { return .None }
+            let seq = try { std.num.parse_u64(std.text.from_utf8_lossy(vb[0u64..ci]))? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            let sid = std.text.from_utf8_lossy(vb[(ci + 1u64)..vb.len()])
+            .Some((seq, sid))
+        }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `b4` S3/R2 SigV4 Snapshot Upload & Download (`4+2` RS Durability)
+// ---------------------------------------------------------------------------
+
+priv fn pad2(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad4(v: i64) -> str {
+    if v < 10i64 { "000${v}" }
+    else if v < 100i64 { "00${v}" }
+    else if v < 1000i64 { "0${v}" }
+    else { "${v}" }
+}
+
+priv fn format_amz_date_now() -> (str, str) needs { std.sys.Clock } {
+    let secs = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+    let days = secs / 86400i64
+    let rem = secs % 86400i64
+    let hh = rem / 3600i64
+    let mm = (rem % 3600i64) / 60i64
+    let ss = rem % 60i64
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let mo = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yf = if mo <= 2i64 { y + 1i64 } else { y }
+    let ds = "${pad4(yf)}${pad2(mo)}${pad2(d)}"
+    ("${ds}T${pad2(hh)}${pad2(mm)}${pad2(ss)}Z", ds)
+}
+
+priv struct B4Target {
+    endpoint: str
+    bucket: str
+    access_key: str
+    secret_key: str
+}
+
+priv struct SigV4Req {
+    host_hdr: str
+    method: str
+    path: str
+    access_key: str
+    secret_key: str
+}
+
+priv fn b4_sigv4_headers(req: SigV4Req, body: [u8]) -> str needs { std.sys.Clock } {
+    let (amz_date, date_stamp) = format_amz_date_now()
+    let payload_hash = proto.to_hex_lower(std.crypto.sha256(body))
+    let canon_hdrs = "host:${req.host_hdr}\nx-amz-content-sha256:${payload_hash}\nx-amz-date:${amz_date}\n"
+    let signed_hdrs = "host;x-amz-content-sha256;x-amz-date"
+    let canon_req = "${req.method}\n${req.path}\n\n${canon_hdrs}\n${signed_hdrs}\n${payload_hash}"
+    let canon_hash = proto.to_hex_lower(std.crypto.sha256(std.bytes.of_str(canon_req)))
+    let scope = "${date_stamp}/us-east-1/s3/aws4_request"
+    let sts = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${canon_hash}"
+    let k_date = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${req.secret_key}"), std.bytes.of_str(date_stamp))
+    let k_reg = std.crypto.hmac_sha256(k_date, std.bytes.of_str("us-east-1"))
+    let k_svc = std.crypto.hmac_sha256(k_reg, std.bytes.of_str("s3"))
+    let k_sign = std.crypto.hmac_sha256(k_svc, std.bytes.of_str("aws4_request"))
+    let sig = proto.to_hex_lower(std.crypto.hmac_sha256(k_sign, std.bytes.of_str(sts)))
+    "x-amz-date: ${amz_date}\r\nx-amz-content-sha256: ${payload_hash}\r\nAuthorization: AWS4-HMAC-SHA256 Credential=${req.access_key}/${scope}, SignedHeaders=${signed_hdrs}, Signature=${sig}\r\n"
+}
+
+/// Ensures the snapshot bucket exists in `b4` and uploads `<db>/<snap_id>.sqlite`.
+priv fn b4_upload_snapshot(
+    target: B4Target,
+    db: str,
+    snap_id: str,
+    data: [u8],
+) -> bool needs { std.sys.Clock, std.sys.Net } {
+    if target.endpoint.is_empty() || target.bucket.is_empty() { return false }
+    let .Some((h, p)) = parse_hp_addr(target.endpoint) else { return false }
+    let host_hdr = "${h}:${p}"
+    // Ensure bucket exists (200 or 409 already exists are both fine).
+    let empty: [u8; 0] = []
+    let b_hdrs = b4_sigv4_headers(SigV4Req { host_hdr: host_hdr.clone(), method: "PUT", path: "/${target.bucket}", access_key: target.access_key.clone(), secret_key: target.secret_key.clone() }, empty)
+    let _ = http_exchange(HttpReq { addr: target.endpoint.clone(), method: "PUT", path: "/${target.bucket}", headers: b_hdrs }, empty)
+
+    let obj_path = "/${target.bucket}/${db}/${snap_id}.sqlite"
+    let o_hdrs = b4_sigv4_headers(SigV4Req { host_hdr: host_hdr.clone(), method: "PUT", path: obj_path.clone(), access_key: target.access_key.clone(), secret_key: target.secret_key.clone() }, data)
+    match http_exchange(HttpReq { addr: target.endpoint.clone(), method: "PUT", path: obj_path, headers: o_hdrs }, data) {
+        .Some((code, _)) => code >= 200u16 && code < 300u16
+        .None => false
+    }
+}
+
+/// Downloads `<db>/<snap_id>.sqlite` from `b4`.
+priv fn b4_download_snapshot(
+    target: B4Target,
+    db: str,
+    snap_id: str,
+) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net } {
+    if target.endpoint.is_empty() || target.bucket.is_empty() { return .None }
+    let .Some((h, p)) = parse_hp_addr(target.endpoint) else { return .None }
+    let host_hdr = "${h}:${p}"
+    let empty: [u8; 0] = []
+    let obj_path = "/${target.bucket}/${db}/${snap_id}.sqlite"
+    let o_hdrs = b4_sigv4_headers(SigV4Req { host_hdr, method: "GET", path: obj_path.clone(), access_key: target.access_key.clone(), secret_key: target.secret_key.clone() }, empty)
+    match http_exchange(HttpReq { addr: target.endpoint.clone(), method: "GET", path: obj_path, headers: o_hdrs }, empty) {
+        .Some((code, body)) => if code == 200u16 { .Some(body) } else { .None }
+        .None => .None
+    }
+}
+
+pub struct ForwardReq {
+    pub target_node: str
+    pub method: str
+    pub path: str
+    pub auth_header: str
+}
+
+/// Proxies a write HTTP request to `req.target_node` (when a write arrives on a non-primary HRW node).
+pub fn forward_http_request(
+    req: ForwardReq,
+    body: [u8],
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Net } {
+    let hdr = if req.auth_header.is_empty() {
+        "Content-Type: application/json\r\n"
+    } else {
+        "Content-Type: application/json\r\nAuthorization: ${req.auth_header}\r\n"
+    }
+    http_exchange(HttpReq { addr: req.target_node.clone(), method: req.method.clone(), path: req.path.clone(), headers: hdr }, body)
+}

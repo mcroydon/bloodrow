@@ -1,0 +1,10 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "pkg/proto",
+        "pkg/config",
+        "pkg/engine",
+        "pkg/server",
+        "app/bloodrow",
+    ]
+}

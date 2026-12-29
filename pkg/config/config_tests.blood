@@ -1,0 +1,21 @@
+namespace config;
+
+test "bloodrow config parses TOML, YAML, and JSON formats with multi-token auth" {
+    assert detect_format("bloodrow.toml")? == .Toml
+    assert detect_format("bloodrow.yml")? == .Yaml
+    assert detect_format("bloodrow.json")? == .Json
+
+    let t = "[server]\nlisten = \"127.0.0.1:8201\"\ndata_dir = \"./dbs\"\nnode_name = \"br1\"\n[cluster]\ncluster_nodes = [\"127.0.0.1:8201\", \"127.0.0.1:8202\"]\n[replication]\nbloodpact_addrs = [\"127.0.0.1:8101\"]\n[snapshots]\nb4_endpoint = \"127.0.0.1:9000\"\nb4_bucket = \"snaps\"\nsnapshot_interval_ops = 100\n[[tokens]]\ntoken = \"rw-tok\"\nreadonly = false\n[[tokens]]\ntoken = \"ro-tok\"\nreadonly = true\n"
+    let c1 = parse_config(t, .Toml)?
+    assert c1.bind_port == 8201u16 && c1.node_name == "br1" && c1.cluster_nodes.len() == 2u64
+    assert c1.bloodpact_addrs.len() == 1u64 && c1.b4_endpoint == "127.0.0.1:9000" && c1.snapshot_interval_ops == 100u64
+    assert c1.tokens.len() == 2u64 && !c1.tokens[0].readonly && c1.tokens[1].readonly
+
+    let y = "server:\n  listen: \"127.0.0.1:8202\"\n  readonly_replica: true\ntokens:\n  - token: \"ytok\"\n    readonly: true\n"
+    let c2 = parse_config(y, .Yaml)?
+    assert c2.bind_port == 8202u16 && c2.readonly_replica && c2.tokens.len() == 1u64
+
+    let j = "{\"server\":{\"listen\":\"127.0.0.1:8203\"},\"tokens\":[{\"token\":\"jtok\",\"readonly\":false}]}"
+    let c3 = parse_config(j, .Json)?
+    assert c3.bind_port == 8203u16 && c3.tokens.len() == 1u64
+}

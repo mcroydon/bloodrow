@@ -1,0 +1,47 @@
+namespace proto;
+
+test "db name validation blocks traversal and accepts valid identifiers" {
+    assert is_valid_db_name("app_prod-1")
+    assert is_valid_db_name("a")
+    assert !is_valid_db_name("")
+    assert !is_valid_db_name("../etc")
+    assert !is_valid_db_name("a/b")
+    assert !is_valid_db_name("Upper")
+    assert !is_valid_db_name("-leading")
+}
+
+test "SQL classifier separates reads, writes, and blocks ATTACH/DETACH/NUL" {
+    assert classify_sql("SELECT * FROM users WHERE id = ?") == .Read
+    assert classify_sql("  -- comment\n  WITH t AS (SELECT 1) SELECT * FROM t") == .Read
+    assert classify_sql("PRAGMA table_info(users)") == .Read
+    assert classify_sql("INSERT INTO users(name) VALUES(?)") == .Write
+    assert classify_sql("CREATE TABLE items(id INTEGER PRIMARY KEY)") == .Write
+    assert classify_sql("ATTACH DATABASE '/etc/passwd' AS x") == .Blocked
+    assert classify_sql("SELECT load_extension('evil.so')") == .Blocked
+    assert classify_sql("PRAGMA journal_mode = OFF") == .Blocked
+    // Inside string literal is fine!
+    assert classify_sql("SELECT 'ATTACH is just text'") == .Read
+}
+
+test "query and batch JSON round-trip with Int, Real, Text, Null, Blob params" {
+    let raw = "{\"sql\":\"INSERT INTO t VALUES(?, ?, ?, ?, ?)\",\"params\":[42, 3.5, \"hello\", null, {\"__blob_b64\":\"AQID\"}],\"bookmark\":\"mydb:7\"}"
+    let req = parse_query_request_json(std.bytes.of_str(raw))?
+    assert req.sql == "INSERT INTO t VALUES(?, ?, ?, ?, ?)"
+    assert req.params.len() == 5u64
+    assert req.bookmark == "mydb:7"
+    assert parse_bookmark(req.bookmark, "mydb") == .Some(7u64)
+    assert parse_bookmark(req.bookmark, "otherdb") == .None
+
+    let enc = encode_query_request_json(req)
+    let req2 = parse_query_request_json(std.bytes.of_str(enc))?
+    assert req2.params.len() == 5u64
+}
+
+test "HRW placement deterministically distributes databases across cluster nodes" {
+    let nodes: Vec<str> = ["127.0.0.1:8201", "127.0.0.1:8202", "127.0.0.1:8203"]
+    let p1 = primary_node_for_db(nodes, "orders")
+    let p2 = primary_node_for_db(nodes, "orders")
+    assert p1 == p2 && p1.is_some()
+    let ranked = select_nodes_hrw(nodes, "analytics")
+    assert ranked.len() == 3u64
+}

@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, Unit Tests, C sqlite3 Interop & TLS Conformance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Clang on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Setup Blood toolchain (pinned to workspace.blood)
+        uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+
+      - name: Verify toolchain version
+        run: blood --version
+
+      - name: Typecheck workspace
+        run: blood check
+
+      - name: Check workspace lint (0 findings)
+        run: |
+          out=$(blood lint 2>&1 | grep -E '^(app|pkg)/' || true)
+          if [ -n "$out" ]; then
+            echo "$out"
+            exit 1
+          fi
+
+      - name: Run Blood unit & TUI tests
+        run: blood test
+
+      - name: Build optimized bloodrow binary
+        run: blood build bloodrow.main --opt 3 --lto thin -o target/bloodrow
+
+      - name: Run live HTTP, C sqlite3 interop, TLS 1.3 & CLI conformance suite
+        run: python3 tools/conformance/bloodrow_probe.py

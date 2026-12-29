@@ -1,0 +1,614 @@
+/// Non-blocking `std.sys.Poll` HTTP/1.1 Keep-Alive & Native Pure-Blood TLS 1.3 Server for `bloodrow`.
+namespace server;
+
+priv const MAX_REQ_BODY: u64 = 16_777_216u64 // 16 MiB
+priv const MAX_HEADER_BYTES: u64 = 16_384u64
+priv const MAX_CONNS: u64 = 128u64
+priv const HEADER_TIMEOUT_MS: u64 = 10_000u64
+priv const IDLE_TIMEOUT_MS: u64 = 30_000u64
+priv const TOKEN_LISTENER: u64 = 1u64
+priv const TOKEN_CONN_BASE: u64 = 100u64
+
+pub struct RunError {
+    pub detail: str
+}
+
+priv struct HttpConn {
+    alive: bool
+    raw_fd: i32
+    rx: std.bytes.Bytes
+    wire_rx: std.bytes.Bytes
+    wire_tx: std.bytes.Bytes
+    last_active_ms: u64
+}
+
+priv fn HttpConn.empty() -> HttpConn {
+    HttpConn {
+        alive: false,
+        raw_fd: -1i32,
+        rx: std.bytes.Bytes.new(),
+        wire_rx: std.bytes.Bytes.new(),
+        wire_tx: std.bytes.Bytes.new(),
+        last_active_ms: 0u64,
+    }
+}
+
+priv struct HttpResponse {
+    status: str
+    content_type: str
+    extra_headers: str
+    body: Vec<u8>
+}
+
+priv fn json_resp(status: str, body: str) -> HttpResponse {
+    HttpResponse { status: status.clone(), content_type: "application/json", extra_headers: "", body: std.bytes.of_str(body) }
+}
+
+priv fn err_resp(status: str, code: str, msg: str) -> HttpResponse {
+    json_resp(status, "{\"ok\":false,\"error\":\"${proto.json_escape(code)}\",\"message\":\"${proto.json_escape(msg)}\"}\n")
+}
+
+priv fn map_engine_err(e: engine.Error) -> HttpResponse {
+    match e {
+        .InvalidDbName => err_resp("400 Bad Request", "invalid_db_name", "Database name must match ^[a-z0-9][a-z0-9_-]{0,62}$.")
+        .InvalidSnapshotId => err_resp("400 Bad Request", "invalid_snapshot_id", "Invalid snapshot identifier.")
+        .DbAlreadyExists => err_resp("409 Conflict", "db_already_exists", "Database already exists.")
+        .DbNotFound => err_resp("404 Not Found", "db_not_found", "Database not found.")
+        .BlockedSql => err_resp("403 Forbidden", "blocked_sql", "Statement blocked by tenant isolation policy.")
+        .ReadOnlyReplica => err_resp("403 Forbidden", "readonly_replica", "Node is configured as a read-only replica.")
+        .SqlError => err_resp("400 Bad Request", "sql_error", "SQL execution failed.")
+        .BookmarkNotReached => err_resp("503 Service Unavailable", "bookmark_not_reached", "Replica has not reached the requested session bookmark.")
+        .ReplicationConflict => err_resp("409 Conflict", "replication_conflict", "Write fencing conflict in bloodpact; retry on primary.")
+        .SnapshotNotFound => err_resp("404 Not Found", "snapshot_not_found", "Snapshot not found.")
+        .IoError => err_resp("500 Internal Server Error", "io_error", "Storage I/O error.")
+    }
+}
+
+priv fn close_conn(mut conns: Vec<HttpConn>, mut slot_tls: Vec<SlotTls>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !conns[idx].alive { return }
+    let rfd = conns[idx].raw_fd
+    conns[idx].alive = false
+    conns[idx].raw_fd = -1i32
+    conns[idx].rx.clear()
+    conns[idx].wire_rx.clear()
+    slot_tls_replace(mut slot_tls[idx], SlotTls.Plain, mut conns[idx].wire_tx, false)
+    conns[idx].wire_tx.clear()
+    if rfd >= 0i32 {
+        let _ = try { std.sys.Poll.deregister(mut poll, rfd)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(std.os.from_raw(rfd))
+    }
+}
+
+priv fn send_vectored(raw_fd: i32, head: [u8], body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let f = std.os.from_raw(raw_fd)
+    let h_off = 0u64
+    let b_off = 0u64
+    let retries = 0u32
+    let ok = true
+    while h_off < head.len() || b_off < body.len() {
+        let sent = try { std.sys.Net.send_vectored2(f, head[h_off..head.len()], body[b_off..body.len()])? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock && retries < 200u32 {
+                    retries = retries + 1u32
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    continue
+                }
+                ok = false
+                break
+            }
+        }
+        if sent == 0u64 { ok = false; break }
+        retries = 0u32
+        let h_rem = head.len() - h_off
+        if sent <= h_rem { h_off = h_off + sent } else { h_off = head.len(); b_off = b_off + (sent - h_rem) }
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn flush_wire_tx(raw_fd: i32, mut wire_tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if wire_tx.len() == 0u64 { return true }
+    let empty: [u8; 0] = []
+    let ok = send_vectored(raw_fd, wire_tx.view_of(), empty)
+    wire_tx.clear()
+    ok
+}
+
+priv fn send_response(raw_fd: i32, mut st: SlotTls, mut wire_tx: std.bytes.Bytes, resp: HttpResponse, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
+    let head = "HTTP/1.1 ${resp.status}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: ${conn_hdr}\r\nX-Content-Type-Options: nosniff\r\nServer: bloodrow/${proto.BLOODROW_VERSION}\r\n${resp.extra_headers}\r\n"
+    let hb = std.bytes.of_str(head)
+    if slot_tls_is_plain(st) {
+        return send_vectored(raw_fd, hb, resp.body)
+    }
+    if !tls_seal_bytes(mut st, hb, mut wire_tx) { return false }
+    if !resp.body.is_empty() && !tls_seal_bytes(mut st, resp.body, mut wire_tx) { return false }
+    flush_wire_tx(raw_fd, mut wire_tx)
+}
+
+priv fn check_bearer_auth(tokens: Vec<config.ApiToken>, auth_hdr: str) -> Option<bool> {
+    // Returns `.Some(readonly_flag)` on success (or `.Some(false)` if auth disabled), `.None` if unauthorized.
+    if tokens.is_empty() { return .Some(false) }
+    let t = auth_hdr.trim()
+    let supplied = if t.starts_with("Bearer ") || t.starts_with("bearer ") {
+        let b = std.bytes.of_str(t)
+        std.text.from_utf8_lossy(b[7u64..b.len()]).trim()
+    } else {
+        t
+    }
+    if supplied.is_empty() { return .None }
+    for i in 0u64..tokens.len() {
+        if proto.ct_eq_str(tokens[i].token, supplied) {
+            return .Some(tokens[i].readonly)
+        }
+    }
+    .None
+}
+
+priv fn parse_json_str_key(body: [u8], key: str) -> Option<str> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        while cur.next_field()? is .Some(f) {
+            if std.text.from_utf8_lossy(f.key_raw) == key && (f.value.kind()? is .Str) {
+                return .Some(f.value.as_str()?)
+            }
+        }
+        .None
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv struct ParsedHttpReq {
+    method: str
+    path: str
+    auth_hdr: str
+    bookmark_hdr: str
+}
+
+priv fn map_proto_err(err: proto.Error) -> HttpResponse {
+    match err {
+        .InvalidJson => err_resp("400 Bad Request", "invalid_json", "Malformed JSON request payload.")
+        .InvalidSql => err_resp("400 Bad Request", "invalid_sql", "Missing or empty SQL statement.")
+        .InvalidDbName => err_resp("400 Bad Request", "invalid_db_name", "Invalid database name.")
+        .InvalidBookmark => err_resp("400 Bad Request", "invalid_bookmark", "Invalid session bookmark.")
+        .TooManyParams => err_resp("400 Bad Request", "too_many_params", "Too many bound SQL parameters.")
+        .TooManyStatements => err_resp("400 Bad Request", "too_many_statements", "Too many SQL statements in batch.")
+    }
+}
+
+priv fn encode_db_info_json(d: engine.DbInfo) -> str {
+    "{\"name\":\"${proto.json_escape(d.name)}\",\"seq\":${d.seq},\"bookmark\":\"${proto.format_bookmark(d.name, d.seq)}\",\"size_bytes\":${d.size_bytes},\"created_epoch_s\":${d.created_epoch_s},\"snapshots\":${d.snapshots_count}}"
+}
+
+priv fn encode_snap_info_json(s: engine.SnapshotInfo) -> str {
+    let b4f = if s.stored_in_b4 { "true" } else { "false" }
+    "{\"id\":\"${proto.json_escape(s.id)}\",\"db\":\"${proto.json_escape(s.db)}\",\"seq\":${s.seq},\"size_bytes\":${s.size_bytes},\"blake3\":\"${proto.json_escape(s.blake3_hex)}\",\"stored_in_b4\":${b4f},\"created_epoch_s\":${s.created_epoch_s}}"
+}
+
+priv fn handle_request(
+    mut store: engine.RowStore,
+    config: config.Config,
+    http_req: ParsedHttpReq,
+    body: [u8],
+) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let method = http_req.method
+    let path = http_req.path
+    let auth_hdr = http_req.auth_hdr
+    let bookmark_hdr = http_req.bookmark_hdr
+    // 1. Health & Telemetry endpoints (always accessible for liveness checks & `bloodrow --top`).
+    if method == "GET" && (path == "/_bloodrow/health" || path == "/_bloodrow/stats" || path == "/health") {
+        let st = store.stats()
+        let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
+        let ro_flag = if config.readonly_replica { "true" } else { "false" }
+        let j = "{\"ok\":true,\"version\":\"${proto.BLOODROW_VERSION}\",\"node\":\"${proto.json_escape(config.node_name)}\",\"tls\":${tls_flag},\"readonly_replica\":${ro_flag},\"databases\":${st.databases},\"queries_total\":${st.queries_total},\"writes_total\":${st.writes_total},\"snapshots_total\":${st.snapshots_total},\"replications_total\":${st.replications_total},\"b4_uploads_total\":${st.b4_uploads_total},\"cluster_nodes\":${st.cluster_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes}}\n"
+        return json_resp("200 OK", j)
+    }
+
+    // 2. Bearer token authentication.
+    let .Some(token_ro) = check_bearer_auth(config.tokens, auth_hdr) else {
+        return err_resp("401 Unauthorized", "unauthorized", "Missing or invalid Bearer token.")
+    }
+
+    // 3. Database collection: GET/POST /v1/databases
+    if path == "/v1/databases" || path == "/v1/databases/" {
+        if method == "GET" {
+            let list = store.list_dbs()
+            let arr = ""
+            for i in 0u64..list.len() {
+                if i > 0u64 { arr = "${arr}," }
+                arr = "${arr}${encode_db_info_json(list[i])}"
+            }
+            return json_resp("200 OK", "{\"ok\":true,\"databases\":[${arr}]}\n")
+        }
+        if method == "POST" {
+            if token_ro { return err_resp("403 Forbidden", "readonly_token", "Token is read-only.") }
+            let name = match parse_json_str_key(body, "name") { .Some(v) => v, .None => "" }
+            let info = try { store.create_db(name)? } catch { e => return map_engine_err(e) }
+            return json_resp("201 Created", "{\"ok\":true,\"database\":${encode_db_info_json(info)}}\n")
+        }
+        return err_resp("405 Method Not Allowed", "method_not_allowed", "Method not allowed.")
+    }
+
+    // 4. Per-database routes: /v1/databases/:db[/:action]
+    if path.starts_with("/v1/databases/") {
+        let pb = std.bytes.of_str(path)
+        let rest = std.text.from_utf8_lossy(pb[14u64..pb.len()])
+        let segs = rest.split("/")
+        let db = if !segs.is_empty() { segs[0] } else { "" }
+        let action = if segs.len() > 1u64 { segs[1] } else { "" }
+
+        if action.is_empty() {
+            if method == "GET" {
+                let info = try { store.db_info(db)? } catch { e => return map_engine_err(e) }
+                return json_resp("200 OK", "{\"ok\":true,\"database\":${encode_db_info_json(info)}}\n")
+            }
+            if method == "DELETE" {
+                if token_ro { return err_resp("403 Forbidden", "readonly_token", "Token is read-only.") }
+                try { store.drop_db(db)? } catch { e => return map_engine_err(e) }
+                return json_resp("200 OK", "{\"ok\":true,\"dropped\":\"${proto.json_escape(db)}\"}\n")
+            }
+            return err_resp("405 Method Not Allowed", "method_not_allowed", "Method not allowed.")
+        }
+
+        if action == "query" && method == "POST" {
+            let req = try { proto.parse_query_request_json(body)? } catch { e => return map_proto_err(e) }
+            if req.bookmark.is_empty() && !bookmark_hdr.is_empty() { req.bookmark = bookmark_hdr.clone() }
+            let kind = proto.classify_sql(req.sql)
+            if kind == .Blocked { return map_engine_err(.BlockedSql) }
+            if kind == .Write && token_ro { return err_resp("403 Forbidden", "readonly_token", "Read-only token cannot execute write SQL.") }
+
+            // Scale-up HRW write forwarding: if a write arrives on a non-primary node, forward transparently!
+            if kind == .Write {
+                match store.remote_primary_for(db) {
+                    .Some(primary_addr) => {
+                        match engine.forward_http_request(engine.ForwardReq { target_node: primary_addr.clone(), method: "POST", path: path.clone(), auth_header: auth_hdr.clone() }, body) {
+                            .Some((code, fbody)) => return HttpResponse { status: status_line_for(code), content_type: "application/json", extra_headers: "X-Bloodrow-Forwarded: ${primary_addr}\r\n", body: fbody }
+                            .None => return err_resp("502 Bad Gateway", "primary_unreachable", "Failed to forward write to primary ${primary_addr}.")
+                        }
+                    }
+                    .None => {}
+                }
+            }
+
+            let res = try { store.query(db, req)? } catch { e => return map_engine_err(e) }
+            return json_resp("200 OK", "${proto.encode_query_result_json(res)}\n")
+        }
+
+        if action == "batch" && method == "POST" {
+            let stmts = try { proto.parse_batch_request_json(body)? } catch { e => return map_proto_err(e) }
+            let has_w = false
+            for i in 0u64..stmts.len() {
+                let k = proto.classify_sql(stmts[i].sql)
+                if k == .Blocked { return map_engine_err(.BlockedSql) }
+                if k == .Write { has_w = true }
+            }
+            if has_w && token_ro { return err_resp("403 Forbidden", "readonly_token", "Read-only token cannot execute write batch.") }
+            if has_w {
+                match store.remote_primary_for(db) {
+                    .Some(primary_addr) => {
+                        match engine.forward_http_request(engine.ForwardReq { target_node: primary_addr.clone(), method: "POST", path: path.clone(), auth_header: auth_hdr.clone() }, body) {
+                            .Some((code, fbody)) => return HttpResponse { status: status_line_for(code), content_type: "application/json", extra_headers: "X-Bloodrow-Forwarded: ${primary_addr}\r\n", body: fbody }
+                            .None => return err_resp("502 Bad Gateway", "primary_unreachable", "Failed to forward batch to primary.")
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            let res_list = try { store.batch(db, stmts)? } catch { e => return map_engine_err(e) }
+            let arr = ""
+            for i in 0u64..res_list.len() {
+                if i > 0u64 { arr = "${arr}," }
+                arr = "${arr}${proto.encode_query_result_json(res_list[i])}"
+            }
+            return json_resp("200 OK", "{\"ok\":true,\"results\":[${arr}]}\n")
+        }
+
+        if action == "migrate" && method == "POST" {
+            if token_ro { return err_resp("403 Forbidden", "readonly_token", "Read-only token cannot run migrations.") }
+            let mname = match parse_json_str_key(body, "name") { .Some(v) => v, .None => "" }
+            let msql = match parse_json_str_key(body, "sql") { .Some(v) => v, .None => "" }
+            if mname.is_empty() || msql.is_empty() { return err_resp("400 Bad Request", "invalid_migration", "Expected {\"name\":\"...\",\"sql\":\"...\"}.") }
+            let applied = try { store.apply_migration(db, mname, msql)? } catch { e => return map_engine_err(e) }
+            let app_s = if applied { "true" } else { "false" }
+            return json_resp("200 OK", "{\"ok\":true,\"name\":\"${proto.json_escape(mname)}\",\"applied\":${app_s}}\n")
+        }
+
+        if action == "snapshots" {
+            if method == "GET" {
+                let list = try { store.list_snapshots(db)? } catch { e => return map_engine_err(e) }
+                let arr = ""
+                for i in 0u64..list.len() {
+                    if i > 0u64 { arr = "${arr}," }
+                    arr = "${arr}${encode_snap_info_json(list[i])}"
+                }
+                return json_resp("200 OK", "{\"ok\":true,\"snapshots\":[${arr}]}\n")
+            }
+            if method == "POST" {
+                if token_ro { return err_resp("403 Forbidden", "readonly_token", "Read-only token cannot create snapshots.") }
+                let cid = match parse_json_str_key(body, "id") { .Some(v) => v, .None => "" }
+                let info = try { store.create_snapshot(db, cid)? } catch { e => return map_engine_err(e) }
+                return json_resp("201 Created", "{\"ok\":true,\"snapshot\":${encode_snap_info_json(info)}}\n")
+            }
+        }
+
+        if action == "restore" && method == "POST" {
+            if token_ro { return err_resp("403 Forbidden", "readonly_token", "Read-only token cannot restore snapshots.") }
+            let sid = match parse_json_str_key(body, "snapshot_id") { .Some(v) => v, .None => "" }
+            let info = try { store.restore_snapshot(db, sid)? } catch { e => return map_engine_err(e) }
+            return json_resp("200 OK", "{\"ok\":true,\"restored\":${encode_db_info_json(info)}}\n")
+        }
+
+        if action == "export" && method == "GET" {
+            let bytes = try { store.export_db_bytes(db)? } catch { e => return map_engine_err(e) }
+            return HttpResponse {
+                status: "200 OK",
+                content_type: "application/vnd.sqlite3",
+                extra_headers: "Content-Disposition: attachment; filename=\"${db}.sqlite\"\r\n",
+                body: bytes,
+            }
+        }
+    }
+
+    err_resp("404 Not Found", "not_found", "Unknown endpoint.")
+}
+
+priv fn status_line_for(code: u16) -> str {
+    if code == 200u16 { "200 OK" }
+    else if code == 201u16 { "201 Created" }
+    else if code == 400u16 { "400 Bad Request" }
+    else if code == 401u16 { "401 Unauthorized" }
+    else if code == 403u16 { "403 Forbidden" }
+    else if code == 404u16 { "404 Not Found" }
+    else if code == 409u16 { "409 Conflict" }
+    else if code == 503u16 { "503 Service Unavailable" }
+    else { "${code} Status" }
+}
+
+/// Runs the `bloodrow` HTTP/1.1 Keep-Alive (or native TLS 1.3 HTTPS) server.
+pub fn run(config: config.Config) -> u8 needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+} fails { RunError } {
+    let adv = if !config.advertise_addr.is_empty() { config.advertise_addr.clone() } else { "${config.bind_host}:${config.bind_port}" }
+    let eng_cfg = engine.Config {
+        data_dir: config.data_dir.clone(),
+        node_name: config.node_name.clone(),
+        advertise_addr: adv,
+        readonly_replica: config.readonly_replica,
+        cluster_nodes: config.cluster_nodes.clone(),
+        bloodpact_addrs: config.bloodpact_addrs.clone(),
+        bloodpact_token: config.bloodpact_token.clone(),
+        b4_endpoint: config.b4_endpoint.clone(),
+        b4_bucket: config.b4_bucket.clone(),
+        b4_access_key: config.b4_access_key.clone(),
+        b4_secret_key: config.b4_secret_key.clone(),
+        snapshot_interval_ops: config.snapshot_interval_ops,
+    }
+    let store = engine.RowStore.open(eng_cfg)
+
+    let tls_enabled = !config.tls_cert.is_empty() && !config.tls_key.is_empty()
+    let tls_srv_opt: Option<tls.TlsServer> = if tls_enabled {
+        .Some(load_tls_server(config.tls_cert, config.tls_key)?)
+    } else {
+        .None
+    }
+    defer {
+        match move tls_srv_opt {
+            .Some(ts) => tls.TlsServer.close(move ts)
+            .None => {}
+        }
+    }
+
+    let addr = try { std.sys.SocketAddr.parse_ip(config.bind_host, config.bind_port)? } catch {
+        std.Malformed { .. } => fail RunError { detail: "invalid bind '${config.bind_host}:${config.bind_port}'" }
+    }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256i32, v6_only: .None })?
+    } catch { std.sys.IoError { .. } => fail RunError { detail: "failed to listen on ${config.bind_host}:${config.bind_port}" } }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+
+    let poll = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); fail RunError { detail: "poll open failed" } }
+    }
+    let raw_l = std.os.into_raw(move listener)
+    let _ = try { std.sys.Poll.register(mut poll, raw_l, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+
+    let conns: Vec<HttpConn> = Vec.with_capacity(MAX_CONNS)
+    let slot_tls = Vec.new_linear<SlotTls>()
+    for _ in 0u64..MAX_CONNS {
+        conns.push(HttpConn.empty())
+        slot_tls.push_linear(SlotTls.Plain)
+    }
+    defer {
+        for i in 0u64..MAX_CONNS { if conns[i].alive { close_conn(mut conns, mut slot_tls, mut poll, i) } }
+        Vec.drain_with(move slot_tls) { move st => let s = std.bytes.Bytes.new(); slot_tls_close(move st, mut s, false) }
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128u64)
+    let scheme = if tls_enabled { "https" } else { "http" }
+    std.sys.Stdio.eprintln("bloodrow ${proto.BLOODROW_VERSION} listening on ${scheme}://${config.bind_host}:${config.bind_port} node=${config.node_name} bloodpact=${config.bloodpact_addrs.len()} b4=${if config.b4_endpoint.is_empty() { "local" } else { config.b4_endpoint }}")
+
+    while true {
+        events.clear()
+        let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000u64))?; true } catch { std.sys.IoError { .. } => false }
+        let now_ns = std.sys.Clock.now()
+        let now_ms = now_ns / 1_000_000u64
+
+        for ci in 0u64..MAX_CONNS {
+            if conns[ci].alive {
+                if tls_enabled && slot_tls_handshake_expired(slot_tls[ci], now_ns) {
+                    close_conn(mut conns, mut slot_tls, mut poll, ci)
+                    continue
+                }
+                let lim = if conns[ci].rx.len() > 0u64 { HEADER_TIMEOUT_MS } else { IDLE_TIMEOUT_MS }
+                if now_ms >= conns[ci].last_active_ms + lim {
+                    close_conn(mut conns, mut slot_tls, mut poll, ci)
+                }
+            }
+        }
+
+        for ei in 0u64..events.len() {
+            let tok = events[ei].token.raw
+            if tok == TOKEN_LISTENER {
+                let lf = std.os.from_raw(raw_l)
+                while true {
+                    let cfd = try { std.sys.Net.accept_nonblocking(lf)? } catch { std.sys.IoError { .. } => break }
+                    let rfd = std.os.into_raw(move cfd)
+                    let placed = for si in 0u64..MAX_CONNS {
+                        if !conns[si].alive {
+                            let tls_ok = true
+                            if tls_srv_opt is .Some(ts) {
+                                match random_tls_seed32() {
+                                    .Some(seed) => slot_tls_replace(mut slot_tls[si], SlotTls.Handshaking { hs: ts.handshake(seed), started_ns: now_ns }, mut conns[si].wire_tx, false)
+                                    .None => { tls_ok = false }
+                                }
+                            } else {
+                                slot_tls_replace(mut slot_tls[si], SlotTls.Plain, mut conns[si].wire_tx, false)
+                            }
+                            if !tls_ok { break false }
+                            conns[si].alive = true
+                            conns[si].raw_fd = rfd
+                            conns[si].rx.clear()
+                            conns[si].wire_rx.clear()
+                            conns[si].wire_tx.clear()
+                            conns[si].last_active_ms = now_ms
+                            let _ = try { std.sys.Poll.register(mut poll, rfd, std.sys.Token { raw: TOKEN_CONN_BASE + si }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+                            break true
+                        }
+                    } else { false }
+                    if !placed { std.sys.Net.close_quiet(std.os.from_raw(rfd)) }
+                }
+                let _ = std.os.into_raw(move lf)
+            } else if tok >= TOKEN_CONN_BASE && tok < TOKEN_CONN_BASE + MAX_CONNS {
+                let si = tok - TOKEN_CONN_BASE
+                if conns[si].alive {
+                    let cf = std.os.from_raw(conns[si].raw_fd)
+                    let closed = false
+                    if slot_tls_is_plain(slot_tls[si]) {
+                        while true {
+                            let n = try { std.sys.Net.recv(cf, mut conns[si].rx)? } catch {
+                                std.sys.IoError { kind, .. } => { if kind != .WouldBlock { closed = true }; break }
+                            }
+                            if n == 0u64 { closed = true; break }
+                            conns[si].last_active_ms = now_ms
+                            if conns[si].rx.len() > MAX_REQ_BODY + MAX_HEADER_BYTES { closed = true; break }
+                        }
+                    } else {
+                        while true {
+                            let n = try { std.sys.Net.recv(cf, mut conns[si].wire_rx)? } catch {
+                                std.sys.IoError { kind, .. } => { if kind != .WouldBlock { closed = true }; break }
+                            }
+                            if n == 0u64 { closed = true; break }
+                            conns[si].last_active_ms = now_ms
+                            if conns[si].wire_rx.len() > MAX_REQ_BODY + 262_144u64 { closed = true; break }
+                        }
+                    }
+                    let _ = std.os.into_raw(move cf)
+
+                    if !slot_tls_is_plain(slot_tls[si]) {
+                        let (keep_tls, peer_eof) = tls_process_incoming(mut slot_tls[si], mut conns[si].wire_rx, mut conns[si].rx, MAX_REQ_BODY + MAX_HEADER_BYTES, mut conns[si].wire_tx)
+                        if conns[si].wire_tx.len() > 0u64 && !flush_wire_tx(conns[si].raw_fd, mut conns[si].wire_tx) {
+                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            continue
+                        }
+                        if !keep_tls { close_conn(mut conns, mut slot_tls, mut poll, si); continue }
+                        if peer_eof { closed = true }
+                    }
+
+                    while conns[si].alive {
+                        let view = conns[si].rx.view_of()
+                        let .Some(hend) = find_crlf2(view) else {
+                            if view.len() > MAX_HEADER_BYTES {
+                                let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, err_resp("431 Request Header Fields Too Large", "headers_too_large", "HTTP headers exceed 16 KiB."), false)
+                                close_conn(mut conns, mut slot_tls, mut poll, si)
+                            }
+                            break
+                        }
+                        if hend > MAX_HEADER_BYTES {
+                            let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, err_resp("431 Request Header Fields Too Large", "headers_too_large", "HTTP headers exceed 16 KiB."), false)
+                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            break
+                        }
+                        let hstr = std.text.from_utf8_lossy(view[0u64..hend])
+                        let clen_s = header_val(hstr, "content-length")
+                        let clen = if clen_s.is_empty() { 0u64 } else {
+                            try { std.num.parse_u64(clen_s.trim())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                        }
+                        if clen > MAX_REQ_BODY {
+                            let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, err_resp("413 Payload Too Large", "body_too_large", "Request body exceeds 16 MiB."), false)
+                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            break
+                        }
+                        if view.len() < hend + clen { break }
+
+                        let req_body: Vec<u8> = Vec.with_capacity(clen)
+                        for bi in hend..(hend + clen) { req_body.push(view[bi]) }
+                        conns[si].rx.consume(hend + clen)
+
+                        let lines = hstr.split("\r\n")
+                        let parts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
+                        if parts.len() < 2u64 { close_conn(mut conns, mut slot_tls, mut poll, si); break }
+                        let method = parts[0]
+                        let target = parts[1].split("?")[0]
+                        let keep_alive = ascii_lower(header_val(hstr, "connection")) != "close"
+                        let auth_hdr = header_val(hstr, "authorization")
+                        let bm_hdr = header_val(hstr, "x-bloodrow-bookmark")
+
+                        let resp = handle_request(
+                            mut store,
+                            config,
+                            ParsedHttpReq { method: method.clone(), path: target.clone(), auth_hdr, bookmark_hdr: bm_hdr },
+                            req_body,
+                        )
+                        let sent_ok = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, resp, keep_alive)
+                        if !sent_ok || !keep_alive {
+                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            break
+                        }
+                    }
+
+                    if closed && conns[si].alive { close_conn(mut conns, mut slot_tls, mut poll, si) }
+                }
+            }
+        }
+    }
+    0u8
+}
+
+priv fn find_crlf2(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0u64..(buf.len() - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn header_val(hstr: str, name_lower: str) -> str {
+    let lines = hstr.split("\r\n")
+    for i in 1u64..lines.len() {
+        let lb = std.bytes.of_str(lines[i])
+        let col: Option<u64> = for k in 0u64..lb.len() {
+            if lb[k] == 58u8 { break .Some(k) }
+        } else { .None }
+        match col {
+            .Some(ci) => {
+                if ascii_lower(std.text.from_utf8_lossy(lb[0u64..ci]).trim()) == name_lower {
+                    return std.text.from_utf8_lossy(lb[(ci + 1u64)..lb.len()]).trim()
+                }
+            }
+            .None => {}
+        }
+    }
+    ""
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}

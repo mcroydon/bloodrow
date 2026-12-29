@@ -1,0 +1,10 @@
+/// Pure sans-I/O protocol types, SQL classifier, JSON codecs, session bookmarks,
+/// and HRW Rendezvous placement for `bloodrow` (`caps: []`, zero `unsafe`).
+Package {
+    name: "proto"
+    version: "0.1.0"
+    src: "."
+    deps: []
+    caps: []
+    test_caps: []
+}
