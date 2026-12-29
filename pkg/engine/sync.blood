@@ -350,17 +350,17 @@ pub struct ForwardReq {
     pub method: str
     pub path: str
     pub auth_header: str
+    pub cluster_token: str
 }
 
 /// Proxies a write HTTP request to `req.target_node` (when a write arrives on a non-primary HRW node).
+/// Always attaches `X-Bloodrow-Hop: 1` to prevent forwarding loops and optional `X-Bloodrow-Cluster-Token`.
 pub fn forward_http_request(
     req: ForwardReq,
     body: [u8],
 ) -> Option<(u16, Vec<u8>)> needs { std.sys.Net } {
-    let hdr = if req.auth_header.is_empty() {
-        "Content-Type: application/json\r\n"
-    } else {
-        "Content-Type: application/json\r\nAuthorization: ${req.auth_header}\r\n"
-    }
+    let auth_line = if req.auth_header.is_empty() { "" } else { "Authorization: ${req.auth_header}\r\n" }
+    let ctok_line = if req.cluster_token.is_empty() { "" } else { "X-Bloodrow-Cluster-Token: ${req.cluster_token}\r\n" }
+    let hdr = "Content-Type: application/json\r\nX-Bloodrow-Hop: 1\r\n${auth_line}${ctok_line}"
     http_exchange(HttpReq { addr: req.target_node.clone(), method: req.method.clone(), path: req.path.clone(), headers: hdr }, body)
 }

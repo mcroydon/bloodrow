@@ -2,10 +2,11 @@
 /// and HRW Rendezvous database placement for `bloodrow` (`caps: []`, zero `unsafe`).
 namespace rowproto;
 
-pub const BLOODROW_VERSION: str = "0.1.1"
+pub const BLOODROW_VERSION: str = "0.2.0"
 pub const MAX_PARAMS: u64 = 1024u64
 pub const MAX_BATCH_STMTS: u64 = 256u64
 pub const MAX_ROWS_PER_QUERY: u64 = 10_000u64
+pub const MAX_SQL_BYTES: u64 = 262_144u64
 
 @derive(Copy, Eq)
 pub enum Error {
@@ -129,37 +130,174 @@ pub fn parse_bookmark(raw: str, expected_db: str) -> Option<u64> {
     }
 }
 
-/// Classifies a SQL statement as `Read`, `Write`, or `Blocked` (blocks `ATTACH`, `DETACH`,
-/// `LOAD_EXTENSION`, and NUL bytes to guarantee strict per-database filesystem isolation!).
+/// Hardened single-pass SQL lexer & safety classifier (`Read`, `Write`, or `Blocked`).
+///
+/// Security invariants enforced outside SQL comments & quoted literals:
+/// - Rejects NUL bytes, oversized SQL (`> MAX_SQL_BYTES`), unclosed block comments (`/*`),
+///   and unclosed string literals (`'`).
+/// - Properly skips `-- ...\n` and `/* ... */` comments so quotes inside comments can NEVER
+///   blind keyword detection (prevents `-- '\nATTACH DATABASE` desync bypasses).
+/// - Blocks `ATTACH`, `DETACH`, `LOAD_EXTENSION`, and `VACUUM` (prevents `VACUUM INTO` host writes).
+/// - Blocks stacked multi-statement SQL (`SELECT 1; DROP TABLE ...`) so read-only tokens/replicas
+///   cannot be bypassed via semicolons (use `/batch` for multi-statement transactions).
+/// - Restricts `PRAGMA` strictly to read-only introspection allowlist with zero assignment (`=`)
+///   or write arguments.
 pub fn classify_sql(sql: str) -> SqlKind {
     let b = std.bytes.of_str(sql)
+    if b.is_empty() || b.len() > MAX_SQL_BYTES { return .Blocked }
     for i in 0u64..b.len() {
         if b[i] == 0u8 { return .Blocked }
     }
+
     let up = ascii_upper(sql)
-    // Block tenant-escape SQL keywords anywhere outside string literals (fast upper scan).
-    if contains_keyword(up, "ATTACH") || contains_keyword(up, "DETACH") || contains_keyword(up, "LOAD_EXTENSION") {
-        return .Blocked
-    }
-    // Extract first leading SQL keyword (skipping whitespace & `--` / `/* */` comments).
-    let kw = leading_keyword(up)
-    if kw == "SELECT" || kw == "VALUES" || kw == "EXPLAIN" {
-        return .Read
-    }
-    if kw == "WITH" {
-        // `WITH ... INSERT/UPDATE/DELETE` is a Write; pure `WITH ... SELECT` is a Read.
-        if contains_keyword(up, "INSERT") || contains_keyword(up, "UPDATE") || contains_keyword(up, "DELETE") || contains_keyword(up, "REPLACE") {
-            return .Write
+    let ub = std.bytes.of_str(up)
+    let n = ub.len()
+    let i = 0u64
+    let first_kw = ""
+    let second_kw = ""
+    let seen_semi = false
+    let has_write_kw = false
+    let has_eq = false
+    let has_lparen = false
+
+    while i < n {
+        let c = ub[i]
+        // Whitespace
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i = i + 1u64
+            continue
         }
-        return .Read
+        // Line comment `-- ... \n`
+        if c == 45u8 && i + 1u64 < n && ub[i + 1u64] == 45u8 {
+            i = i + 2u64
+            while i < n && ub[i] != 10u8 { i = i + 1u64 }
+            continue
+        }
+        // Block comment `/* ... */` (unclosed -> Blocked!)
+        if c == 47u8 && i + 1u64 < n && ub[i + 1u64] == 42u8 {
+            i = i + 2u64
+            let closed = false
+            while i + 1u64 < n {
+                if ub[i] == 42u8 && ub[i + 1u64] == 47u8 {
+                    i = i + 2u64
+                    closed = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed { return .Blocked }
+            continue
+        }
+        // Any token after a semicolon indicates stacked multi-statement SQL -> Blocked!
+        if seen_semi {
+            if c == 59u8 { i = i + 1u64; continue }
+            return .Blocked
+        }
+        if c == 59u8 {
+            if !first_kw.is_empty() { seen_semi = true }
+            i = i + 1u64
+            continue
+        }
+        // Single-quoted string literal `'...'` (with `''` escape; unclosed -> Blocked!)
+        if c == 39u8 {
+            i = i + 1u64
+            let closed = false
+            while i < n {
+                if ub[i] == 39u8 {
+                    if i + 1u64 < n && ub[i + 1u64] == 39u8 {
+                        i = i + 2u64
+                        continue
+                    }
+                    i = i + 1u64
+                    closed = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed { return .Blocked }
+            continue
+        }
+        // Double-quoted identifier `"..."` (with `""` escape)
+        if c == 34u8 {
+            i = i + 1u64
+            let closed = false
+            while i < n {
+                if ub[i] == 34u8 {
+                    if i + 1u64 < n && ub[i + 1u64] == 34u8 {
+                        i = i + 2u64
+                        continue
+                    }
+                    i = i + 1u64
+                    closed = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed { return .Blocked }
+            continue
+        }
+        // Backtick / bracket identifiers
+        if c == 96u8 {
+            i = i + 1u64
+            let closed = false
+            while i < n {
+                if ub[i] == 96u8 { i = i + 1u64; closed = true; break }
+                i = i + 1u64
+            }
+            if !closed { return .Blocked }
+            continue
+        }
+        if c == 91u8 {
+            i = i + 1u64
+            let closed = false
+            while i < n {
+                if ub[i] == 93u8 { i = i + 1u64; closed = true; break }
+                i = i + 1u64
+            }
+            if !closed { return .Blocked }
+            continue
+        }
+        if c == 61u8 { has_eq = true; i = i + 1u64; continue }
+        if c == 40u8 { has_lparen = true; i = i + 1u64; continue }
+
+        // Bare identifier / SQL keyword
+        if is_ident_byte(c) {
+            let start = i
+            while i < n && is_ident_byte(ub[i]) { i = i + 1u64 }
+            let tok = std.text.from_utf8_lossy(ub[start..i])
+            if tok == "ATTACH" || tok == "DETACH" || tok == "LOAD_EXTENSION" || tok == "VACUUM" {
+                return .Blocked
+            }
+            if first_kw.is_empty() {
+                first_kw = tok.clone()
+            } else if second_kw.is_empty() {
+                second_kw = tok.clone()
+            }
+            if tok == "INSERT" || tok == "UPDATE" || tok == "DELETE" || tok == "REPLACE" || tok == "CREATE" || tok == "DROP" || tok == "ALTER" {
+                has_write_kw = true
+            }
+            continue
+        }
+        i = i + 1u64
     }
-    if kw == "PRAGMA" {
-        // Allow read-only introspection PRAGMAs (`table_info`, `table_list`, `index_list`, `foreign_key_list`, `database_list`).
-        if up.contains("=") { return .Blocked }
-        if up.contains("TABLE_INFO") || up.contains("TABLE_LIST") || up.contains("INDEX_LIST") || up.contains("FOREIGN_KEY_LIST") || up.contains("USER_VERSION") {
+
+    if first_kw.is_empty() { return .Blocked }
+    if first_kw == "PRAGMA" {
+        if has_eq { return .Blocked }
+        if second_kw == "TABLE_INFO" || second_kw == "TABLE_LIST" || second_kw == "INDEX_LIST" || second_kw == "FOREIGN_KEY_LIST" {
+            return .Read
+        }
+        if second_kw == "USER_VERSION" && !has_lparen {
             return .Read
         }
         return .Blocked
+    }
+    if first_kw == "SELECT" || first_kw == "VALUES" {
+        return .Read
+    }
+    if first_kw == "WITH" || first_kw == "EXPLAIN" {
+        if has_write_kw { return .Write }
+        return .Read
     }
     .Write
 }
@@ -225,27 +363,36 @@ pub fn to_hex_lower(data: [u8]) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// Escapes a string safely for JSON serialization.
-pub fn json_escape(s: str) -> str {
+/// Appends JSON-escaped UTF-8 bytes directly into `out` in O(N) without intermediate copies.
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
     let b = std.bytes.of_str(s)
-    let out: Vec<u8> = Vec.with_capacity(b.len() + 8u64)
+    let hex: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let run_start = 0u64
     for i in 0u64..b.len() {
         let c = b[i]
-        if c == 34u8 { out.push(92u8); out.push(34u8) }
-        else if c == 92u8 { out.push(92u8); out.push(92u8) }
-        else if c == 10u8 { out.push(92u8); out.push(110u8) }
-        else if c == 13u8 { out.push(92u8); out.push(114u8) }
-        else if c == 9u8 { out.push(92u8); out.push(116u8) }
-        else if c < 32u8 {
-            let hex: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
-            out.push(92u8); out.push(117u8); out.push(48u8); out.push(48u8)
-            out.push(hex[((c >> 4u8) & 0x0fu8).to_u64()])
-            out.push(hex[(c & 0x0fu8).to_u64()])
-        } else {
-            out.push(c)
+        if c == 34u8 || c == 92u8 || c < 32u8 {
+            if i > run_start { out.push_bytes(b[run_start..i]) }
+            if c == 34u8 { out.push_byte(92u8); out.push_byte(34u8) }
+            else if c == 92u8 { out.push_byte(92u8); out.push_byte(92u8) }
+            else if c == 10u8 { out.push_byte(92u8); out.push_byte(110u8) }
+            else if c == 13u8 { out.push_byte(92u8); out.push_byte(114u8) }
+            else if c == 9u8 { out.push_byte(92u8); out.push_byte(116u8) }
+            else {
+                out.push_byte(92u8); out.push_byte(117u8); out.push_byte(48u8); out.push_byte(48u8)
+                out.push_byte(hex[((c >> 4u8) & 0x0fu8).to_u64()])
+                out.push_byte(hex[(c & 0x0fu8).to_u64()])
+            }
+            run_start = i + 1u64
         }
     }
-    std.text.from_utf8_lossy(out)
+    if run_start < b.len() { out.push_bytes(b[run_start..b.len()]) }
+}
+
+/// Escapes a string safely for JSON serialization.
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.bytes.of_str(s).len() + 8u64)
+    push_json_escaped(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Encodes raw bytes as RFC 4648 base64 (for JSON `Blob` transport).
@@ -299,63 +446,106 @@ pub fn base64_decode(s: str) -> Vec<u8> {
     out
 }
 
+priv fn push_sql_val_json(mut out: std.bytes.Bytes, v: SqlVal) {
+    match v {
+        .Null => out.push_str("null")
+        .Int(n) => out.push_str("${n}")
+        .Real(f) => out.push_str("${f}")
+        .Text(s) => {
+            out.push_byte(34u8)
+            push_json_escaped(mut out, s)
+            out.push_byte(34u8)
+        }
+        .Blob(bs) => {
+            out.push_str("{\"__blob_b64\":\"")
+            out.push_str(base64_encode(bs))
+            out.push_str("\"}")
+        }
+    }
+}
+
 /// Serializes a `SqlVal` to JSON (`Blob` serializes as `{"__blob_b64":"..."}`).
 pub fn encode_sql_val_json(v: SqlVal) -> str {
-    match v {
-        .Null => "null"
-        .Int(n) => "${n}"
-        .Real(f) => "${f}"
-        .Text(s) => "\"${json_escape(s)}\""
-        .Blob(bs) => "{\"__blob_b64\":\"${base64_encode(bs)}\"}"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    push_sql_val_json(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_query_request_json(mut out: std.bytes.Bytes, req: QueryRequest) {
+    out.push_str("{\"sql\":\"")
+    push_json_escaped(mut out, req.sql)
+    out.push_str("\",\"params\":[")
+    for i in 0u64..req.params.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_sql_val_json(mut out, req.params[i])
     }
+    out.push_byte(93u8)
+    if !req.bookmark.is_empty() {
+        out.push_str(",\"bookmark\":\"")
+        push_json_escaped(mut out, req.bookmark)
+        out.push_byte(34u8)
+    }
+    out.push_byte(125u8)
 }
 
 /// Serializes a `QueryRequest` to canonical JSON (used for `bloodpact` replication log & HTTP forwarding).
 pub fn encode_query_request_json(req: QueryRequest) -> str {
-    let ps = ""
-    for i in 0u64..req.params.len() {
-        if i > 0u64 { ps = "${ps}," }
-        ps = "${ps}${encode_sql_val_json(req.params[i])}"
-    }
-    let bm = if req.bookmark.is_empty() { "" } else { ",\"bookmark\":\"${json_escape(req.bookmark)}\"" }
-    "{\"sql\":\"${json_escape(req.sql)}\",\"params\":[${ps}]${bm}}"
+    let out = std.bytes.Bytes.with_capacity(128u64 + req.params.len() * 16u64)
+    push_query_request_json(mut out, req)
+    std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Serializes a batch of `QueryRequest`s to JSON.
+/// Serializes a batch of `QueryRequest`s to JSON in O(N).
 pub fn encode_batch_request_json(stmts: Vec<QueryRequest>) -> str {
-    let body = "{\"statements\":["
+    let out = std.bytes.Bytes.with_capacity(64u64 + stmts.len() * 128u64)
+    out.push_str("{\"statements\":[")
     for i in 0u64..stmts.len() {
-        if i > 0u64 { body = "${body}," }
-        body = "${body}${encode_query_request_json(stmts[i])}"
+        if i > 0u64 { out.push_byte(44u8) }
+        push_query_request_json(mut out, stmts[i])
     }
-    "${body}]}"
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Serializes a `QueryResult` into JSON (returns both `columns` and object `rows` for ergonomic client use).
+/// Serializes a `QueryResult` into JSON in O(N) using pre-sized `std.bytes.Bytes` streaming.
 pub fn encode_query_result_json(res: QueryResult) -> str {
-    let cols_j = "["
+    let est = 256u64 + res.rows.len() * (32u64 + res.columns.len() * 24u64)
+    let out = std.bytes.Bytes.with_capacity(est)
+    out.push_str("{\"ok\":true,\"columns\":[")
     for i in 0u64..res.columns.len() {
-        if i > 0u64 { cols_j = "${cols_j}," }
-        cols_j = "${cols_j}\"${json_escape(res.columns[i])}\""
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_byte(34u8)
+        push_json_escaped(mut out, res.columns[i])
+        out.push_byte(34u8)
     }
-    cols_j = "${cols_j}]"
-
-    let rows_j = "["
+    out.push_str("],\"rows\":[")
+    // Pre-escape column names once instead of per row!
+    let col_keys: Vec<str> = Vec.with_capacity(res.columns.len())
+    for c in 0u64..res.columns.len() {
+        col_keys.push("\"${json_escape(res.columns[c])}\":")
+    }
     for r in 0u64..res.rows.len() {
-        if r > 0u64 { rows_j = "${rows_j}," }
+        if r > 0u64 { out.push_byte(44u8) }
+        out.push_byte(123u8)
         let row = res.rows[r]
-        rows_j = "${rows_j}{"
         for c in 0u64..row.len() {
-            if c > 0u64 { rows_j = "${rows_j}," }
-            let cname = if c < res.columns.len() { res.columns[c].clone() } else { "col_${c}" }
-            rows_j = "${rows_j}\"${json_escape(cname)}\":${encode_sql_val_json(row[c])}"
+            if c > 0u64 { out.push_byte(44u8) }
+            if c < col_keys.len() {
+                out.push_str(col_keys[c])
+            } else {
+                out.push_str("\"col_${c}\":")
+            }
+            push_sql_val_json(mut out, row[c])
         }
-        rows_j = "${rows_j}}"
+        out.push_byte(125u8)
     }
-    rows_j = "${rows_j}]"
-
     let m = res.meta
-    "{\"ok\":true,\"columns\":${cols_j},\"rows\":${rows_j},\"meta\":{\"duration_us\":${m.duration_us},\"changes\":${m.changes},\"last_row_id\":${m.last_row_id},\"rows_read\":${m.rows_read},\"rows_written\":${m.rows_written},\"bookmark\":\"${json_escape(m.bookmark)}\",\"served_by\":\"${json_escape(m.served_by)}\"}}"
+    out.push_str("],\"meta\":{\"duration_us\":${m.duration_us},\"changes\":${m.changes},\"last_row_id\":${m.last_row_id},\"rows_read\":${m.rows_read},\"rows_written\":${m.rows_written},\"bookmark\":\"")
+    push_json_escaped(mut out, m.bookmark)
+    out.push_str("\",\"served_by\":\"")
+    push_json_escaped(mut out, m.served_by)
+    out.push_str("\"}}")
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Parses a JSON query request: `{"sql": "...", "params": [...], "bookmark": "..."}`.
@@ -483,54 +673,4 @@ priv fn ascii_upper(s: str) -> str {
 
 priv fn is_ident_byte(c: u8) -> bool {
     (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
-}
-
-priv fn leading_keyword(up: str) -> str {
-    let b = std.bytes.of_str(up)
-    let i = 0u64
-    let n = b.len()
-    while i < n {
-        while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8 || b[i] == 59u8) {
-            i = i + 1u64
-        }
-        if i + 1u64 < n && b[i] == 45u8 && b[i + 1u64] == 45u8 {
-            while i < n && b[i] != 10u8 { i = i + 1u64 }
-            continue
-        }
-        if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 42u8 {
-            i = i + 2u64
-            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i = i + 1u64 }
-            if i + 1u64 < n { i = i + 2u64 }
-            continue
-        }
-        break
-    }
-    let start = i
-    while i < n && is_ident_byte(b[i]) { i = i + 1u64 }
-    if i == start { "" } else { std.text.from_utf8_lossy(b[start..i]) }
-}
-
-priv fn contains_keyword(up: str, kw: str) -> bool {
-    let b = std.bytes.of_str(up)
-    let kb = std.bytes.of_str(kw)
-    if kb.is_empty() || b.len() < kb.len() { return false }
-    let in_sq = false
-    let i = 0u64
-    while i < b.len() {
-        if b[i] == 39u8 { in_sq = !in_sq; i = i + 1u64; continue }
-        if !in_sq && i + kb.len() <= b.len() {
-            let left_ok = i == 0u64 || !is_ident_byte(b[i - 1u64])
-            let right_ok = (i + kb.len()) == b.len() || !is_ident_byte(b[i + kb.len()])
-            if left_ok && right_ok {
-                let eq = for j in 0u64..kb.len() {
-                    if b[i + j] != kb[j] { break false }
-                } else {
-                    true
-                }
-                if eq { return true }
-            }
-        }
-        i = i + 1u64
-    }
-    false
 }

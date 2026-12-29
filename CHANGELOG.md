@@ -2,6 +2,25 @@
 
 All notable changes to `bloodrow` are documented here.
 
+## [0.2.0] - 2026-12-29
+
+### Performance (482× Single-Write Speedup, 347× Batch Speedup)
+- **Linear `bsqlite.Database` Handle Pool (`pkg/engine`):** `RowStore` now caches up to 64 open, healthy `bsqlite.Database` handles (`open_rw_trusted_with_key` + WAL + `PRAGMA synchronous = NORMAL`) with a cached `SipKey`, evicting/checkpointing cleanly before snapshots, exports, restores, and drops. Exposes `pool_hits` / `pool_misses` in `/_bloodrow/stats`.
+- **O(N) `std.bytes.Bytes` JSON Serialization (`pkg/proto`):** Replaced O(N²) string concatenation across `encode_query_result_json`, `encode_query_request_json`, `encode_batch_request_json`, and `json_escape`, plus pre-escaped column keys once per result set.
+- **Benchmark Harness (`tools/bench/bloodrow_bench.py`):** Reproducible Keep-Alive benchmarks on Apple Silicon improved from `22.2` → **`10,713 req/s`** single INSERTs (`482×`), `209.6` → **`72,647 rows/s`** atomic 10-stmt batches (`347×`), `1,602` → **`4,144 req/s`** 200-row SELECTs (`2.6×`), and `4,744` → **`9,826–11,461 req/s`** point SELECTs (`p50 = 0.09 ms`).
+
+### Security Hardening
+- **Hardened Single-Pass SQL Lexer (`rowproto.classify_sql`):** Closed comment-quote desync bypasses (`-- '\nATTACH DATABASE ...`, `/* ' */ ATTACH ...`), `VACUUM INTO` host file write, stacked multi-statement bypasses (`SELECT 1; DROP TABLE ...`), unclosed comments/strings, `PRAGMA` function-call write arguments (`PRAGMA writable_schema(1)`), and oversized SQL (`> 256 KiB`).
+- **Tenant-Scoped Bearer Tokens (`rowconfig` + `rowserver`):** Optional `databases = ["app", ...]` allowlist on `[[tokens]]` enforcing strict per-database tenant ACLs (`403 db_forbidden`).
+- **Forwarding Loop & Internal Cluster Auth:** Added `X-Bloodrow-Hop: 1` loop detection (`508 Loop Detected`) and `--cluster-token` (`X-Bloodrow-Cluster-Token` constant-time verification) on forwarded peer hops.
+- **Parser Fuzzing:** Added adversarial fuzz tests in `pkg/proto/proto_tests.blood` and live security regression probes in `tools/conformance/bloodrow_probe.py`.
+
+### Distributed Consistency & Jepsen Verification
+- **Two-Phase Fenced Distributed Writes (`BEGIN IMMEDIATE` → SQL → `bloodpact` CAS → `COMMIT`/`ROLLBACK`):** Prevents SQL constraint violations from polluting the `bloodpact` op log and rolls back cleanly on CAS fencing conflicts.
+- **Atomic In-SQLite `_bloodrow_meta` Sequence Persistence:** Persists `seq` inside the same SQLite transaction as every replicated write so `SIGKILL` crashes can never cause catalog-vs-database sequence drift on restart.
+- **Automatic HRW Primary Failover:** When the HRW primary is `SIGKILL`ed with `bloodpact` enabled, surviving nodes automatically fail over and catch up from `bloodpact`/`b4` with zero split-brain.
+- **Jepsen Chaos Suite (`tools/jepsen/bloodrow_jepsen.py`):** 7-process live cluster (`3× bloodrow` + `3× bloodpact` + `b4`) verifying exact `$5,000` bank-transfer conservation under concurrent load + `SIGKILL` primary failover & restart, 20/20 cross-node monotonic session bookmark linearizability, and BLAKE3 silent bit-flip detection + remote `b4` PITR verified by C `sqlite3` `PRAGMA integrity_check`.
+
 ## [0.1.1] - 2026-12-29
 
 ### Changed

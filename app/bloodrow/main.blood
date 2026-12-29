@@ -125,6 +125,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             else if a == "--name" && i + 1u64 < args.len() { cfg.node_name = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--advertise" && i + 1u64 < args.len() { cfg.advertise_addr = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--nodes" && i + 1u64 < args.len() { cfg.cluster_nodes = split_csv(args[i + 1u64]); i = i + 2u64 }
+            else if a == "--cluster-token" && i + 1u64 < args.len() { cfg.cluster_token = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--bloodpact" && i + 1u64 < args.len() { cfg.bloodpact_addrs = split_csv(args[i + 1u64]); i = i + 2u64 }
             else if a == "--bloodpact-token" && i + 1u64 < args.len() { cfg.bloodpact_token = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--b4" && i + 1u64 < args.len() { cfg.b4_endpoint = args[i + 1u64].clone(); i = i + 2u64 }
@@ -133,7 +134,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             else if a == "--b4-secret-key" && i + 1u64 < args.len() { cfg.b4_secret_key = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--tls-cert" && i + 1u64 < args.len() { cfg.tls_cert = args[i + 1u64].clone(); i = i + 2u64 }
             else if a == "--tls-key" && i + 1u64 < args.len() { cfg.tls_key = args[i + 1u64].clone(); i = i + 2u64 }
-            else if a == "--token" && i + 1u64 < args.len() { cfg.tokens.push(rowconfig.ApiToken { token: args[i + 1u64].clone(), readonly: false }); i = i + 2u64 }
+            else if a == "--token" && i + 1u64 < args.len() { cfg.tokens.push(rowconfig.ApiToken { token: args[i + 1u64].clone(), readonly: false, databases: [] }); i = i + 2u64 }
             else if a == "--readonly" { cfg.readonly_replica = true; i = i + 1u64 }
             else { i = i + 1u64 }
         }

@@ -104,6 +104,15 @@ readonly = true
 | `POST /v1/databases/:db/restore` | Point-in-time restore (`{"snapshot_id":"..."}`) from local disk or `b4` |
 | `GET /v1/databases/:db/export` | Download raw SQLite 3 database (`application/vnd.sqlite3`) |
 
+## Performance (v0.2.0, Apple Silicon HTTP/1.1 Keep-Alive)
+
+| Workload | Throughput | `p50` | `p99` |
+| :--- | ---: | ---: | ---: |
+| **Point SELECT** (500 reqs) | `9,826 – 11,461 req/s` | `0.08–0.09 ms` | `0.19–0.24 ms` |
+| **200-Row SELECT** (JSON streaming) | `4,144 req/s` | `0.23 ms` | `0.32 ms` |
+| **Single INSERT** (pooled WAL handle) | `10,713 req/s` | `0.09 ms` | `0.15 ms` |
+| **10-Stmt Atomic Batch** | `72,647 rows/s` | `0.13 ms` | `0.19 ms` |
+
 ## Verification & Testing
 
 ```bash
@@ -112,6 +121,8 @@ blood lint
 blood test
 blood build bloodrow.main --opt 3 --lto thin -o target/bloodrow
 python3 tools/conformance/bloodrow_probe.py
+python3 tools/bench/bloodrow_bench.py
+python3 tools/jepsen/bloodrow_jepsen.py   # requires sibling bloodpact & b4 binaries
 ```
 
 ## License

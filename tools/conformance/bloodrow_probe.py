@@ -193,12 +193,21 @@ def probe_1_and_2_native_and_sqlite3(tmp: str):
         assert row["id"] == 1 and row["name"] == evil_name and abs(row["score"] - 98.5) < 1e-9 and row["bio"] is None
         assert base64.b64decode(row["payload"]["__blob_b64"]) == raw_blob, f"blob mismatch: {row['payload']}"
 
-        # Security guardrail: ATTACH DATABASE blocked with 403
-        st, _, blk = json_req("127.0.0.1", port, "POST", "/v1/databases/app/query", {
-            "sql": "ATTACH DATABASE '/tmp/pwn.sqlite' AS pwn",
-            "params": [],
-        })
-        assert st == 403 and blk["error"] == "blocked_sql", f"expected 403 blocked_sql, got {st} {blk}"
+        # Security guardrails: ATTACH, comment-quote desync, VACUUM INTO, stacked queries & PRAGMA write all blocked with 403!
+        for evil_sql in [
+            "ATTACH DATABASE '/tmp/pwn.sqlite' AS pwn",
+            "-- '\nATTACH DATABASE '/tmp/pwn.sqlite' AS pwn",
+            "/* ' */ ATTACH DATABASE '/tmp/pwn.sqlite' AS pwn",
+            "VACUUM INTO '/tmp/pwn_out.sqlite'",
+            "SELECT 1; DROP TABLE users",
+            "PRAGMA writable_schema(1)",
+            "PRAGMA user_version = 99",
+        ]:
+            st, _, blk = json_req("127.0.0.1", port, "POST", "/v1/databases/app/query", {
+                "sql": evil_sql,
+                "params": [],
+            })
+            assert st == 403 and blk["error"] == "blocked_sql", f"expected 403 blocked_sql for {evil_sql!r}, got {st} {blk}"
 
         # Atomic batch rollback on UNIQUE constraint violation
         st, _, bf = json_req("127.0.0.1", port, "POST", "/v1/databases/app/batch", {
@@ -254,7 +263,11 @@ def probe_3_tls_toml_rbac_431(tmp: str):
             f'readonly = false\n\n'
             f'[[tokens]]\n'
             f'token = "secret-ro-token"\n'
-            f'readonly = true\n'
+            f'readonly = true\n\n'
+            f'[[tokens]]\n'
+            f'token = "tenant-only-token"\n'
+            f'readonly = false\n'
+            f'databases = ["allowed_db"]\n'
         )
 
     proc = subprocess.Popen([BLOODROW_BIN, "server", "--config", toml_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -281,11 +294,18 @@ def probe_3_tls_toml_rbac_431(tmp: str):
         st, _, _ = json_req("localhost", port, "POST", "/v1/databases/sec/query", {"sql": "INSERT INTO k VALUES (?)", "params": ["ok"]}, headers=rw_hdr, ssl_ctx=ssl_ctx)
         assert st == 200
 
-        # RO token can SELECT (200) but cannot INSERT (403)
+        # RO token can SELECT (200) but cannot INSERT (403) or CTE-write (403)!
         st, _, r = json_req("localhost", port, "POST", "/v1/databases/sec/query", {"sql": "SELECT v FROM k"}, headers=ro_hdr, ssl_ctx=ssl_ctx)
         assert st == 200 and r["rows"][0]["v"] == "ok"
         st, _, err = json_req("localhost", port, "POST", "/v1/databases/sec/query", {"sql": "INSERT INTO k VALUES ('nope')"}, headers=ro_hdr, ssl_ctx=ssl_ctx)
         assert st == 403 and err["error"] == "readonly_token", f"expected 403 readonly_token, got {st} {err}"
+        st, _, err = json_req("localhost", port, "POST", "/v1/databases/sec/query", {"sql": "WITH x AS (SELECT 1) DELETE FROM k"}, headers=ro_hdr, ssl_ctx=ssl_ctx)
+        assert st == 403 and err["error"] == "readonly_token", f"expected 403 readonly_token on CTE write, got {st} {err}"
+
+        # Tenant-scoped Bearer token cannot access `sec` (403 db_forbidden)
+        tenant_hdr = {"Authorization": "Bearer tenant-only-token"}
+        st, _, err = json_req("localhost", port, "POST", "/v1/databases/sec/query", {"sql": "SELECT v FROM k"}, headers=tenant_hdr, ssl_ctx=ssl_ctx)
+        assert st == 403 and err["error"] == "db_forbidden", f"expected 403 db_forbidden, got {st} {err}"
 
         # Oversized HTTP header (> 16 KiB) rejected with 431
         raw_sock = socket.create_connection(("127.0.0.1", port), timeout=5)

@@ -2,7 +2,7 @@
 /// and HRW Rendezvous placement for `bloodrow` (`caps: []`, zero `unsafe`).
 Package {
     name: "rowproto"
-    version: "0.1.1"
+    version: "0.2.0"
     src: "."
     deps: []
     caps: []

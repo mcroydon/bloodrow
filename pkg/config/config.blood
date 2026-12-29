@@ -15,6 +15,8 @@ pub struct Error {
 pub struct ApiToken {
     pub token: str
     pub readonly: bool
+    /// Optional database allowlist (empty = all databases; non-empty = tenant-scoped ACL).
+    pub databases: Vec<str>
 }
 
 pub struct Config {
@@ -27,6 +29,7 @@ pub struct Config {
     pub tls_cert: str
     pub tls_key: str
     pub cluster_nodes: Vec<str>
+    pub cluster_token: str
     pub bloodpact_addrs: Vec<str>
     pub bloodpact_token: str
     pub b4_endpoint: str
@@ -48,6 +51,7 @@ pub fn Config.default() -> Config {
         tls_cert: "",
         tls_key: "",
         cluster_nodes: [],
+        cluster_token: "",
         bloodpact_addrs: [],
         bloodpact_token: "",
         b4_endpoint: "",
@@ -135,13 +139,14 @@ priv fn apply_str_kv(mut cfg: Config, key: str, val: str) fails { Error } {
     else if key == "tls_cert" { cfg.tls_cert = val.clone() }
     else if key == "tls_key" { cfg.tls_key = val.clone() }
     else if key == "nodes" || key == "cluster_nodes" { cfg.cluster_nodes = split_csv(val) }
+    else if key == "cluster_token" { cfg.cluster_token = val.clone() }
     else if key == "bloodpact" || key == "bloodpact_addrs" { cfg.bloodpact_addrs = split_csv(val) }
     else if key == "bloodpact_token" { cfg.bloodpact_token = val.clone() }
     else if key == "b4_endpoint" { cfg.b4_endpoint = val.clone() }
     else if key == "b4_bucket" { cfg.b4_bucket = val.clone() }
     else if key == "b4_access_key" { cfg.b4_access_key = val.clone() }
     else if key == "b4_secret_key" { cfg.b4_secret_key = val.clone() }
-    else if key == "token" { cfg.tokens.push(ApiToken { token: val.clone(), readonly: false }) }
+    else if key == "token" { cfg.tokens.push(ApiToken { token: val.clone(), readonly: false, databases: [] }) }
     else { fail Error { detail: "unknown string config key '${key}'" } }
 }
 
@@ -196,14 +201,24 @@ priv fn apply_toml_entries(mut cfg: Config, entries: Vec<toml.Entry>) fails { Er
                             .Table { entries: te } => {
                                 let tok = ""
                                 let ro = false
+                                let dbs: Vec<str> = []
                                 for m in 0u64..te.len() {
                                     if te[m].key == "token" {
                                         match te[m].value { .Str { v } => tok = v.clone(), _ => {} }
                                     } else if te[m].key == "readonly" {
                                         match te[m].value { .Bool { v } => ro = v, _ => {} }
+                                    } else if te[m].key == "databases" {
+                                        match te[m].value {
+                                            .Array { items: ditems } => {
+                                                for di in 0u64..ditems.len() {
+                                                    match ditems[di] { .Str { v } => dbs.push(v.clone()), _ => {} }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                 }
-                                cfg.tokens.push(ApiToken { token: tok, readonly: ro })
+                                cfg.tokens.push(ApiToken { token: tok, readonly: ro, databases: dbs })
                             }
                             _ => fail Error { detail: "[[tokens]] entries must be tables" }
                         }
@@ -233,9 +248,9 @@ priv fn parse_toml_config(text: str) -> Config fails { Error } {
 }
 
 priv fn apply_yaml_mapping(mut cfg: Config, doc: yaml.Doc, node: yaml.NodeId) fails { Error } {
-    let skeys: [str; 14] = [
+    let skeys: [str; 15] = [
         "listen", "bind_host", "data_dir", "node_name", "advertise",
-        "tls_cert", "tls_key", "bloodpact_token", "b4_endpoint", "b4_bucket",
+        "tls_cert", "tls_key", "cluster_token", "bloodpact_token", "b4_endpoint", "b4_bucket",
         "b4_access_key", "b4_secret_key", "token", "name",
     ]
     for k in skeys {
@@ -278,9 +293,17 @@ priv fn apply_yaml_mapping(mut cfg: Config, doc: yaml.Doc, node: yaml.NodeId) fa
         while doc.at(tnid, idx) is .Some(item) {
             let tok = ""
             let ro = false
+            let dbs: Vec<str> = []
             if doc.get(item, "token") is .Some(v) { if doc.as_str(v) is .Some(s) { tok = s } }
             if doc.get(item, "readonly") is .Some(v) { if doc.as_bool(v) is .Some(b) { ro = b } }
-            cfg.tokens.push(ApiToken { token: tok, readonly: ro })
+            if doc.get(item, "databases") is .Some(dnid) {
+                let di = 0u64
+                while doc.at(dnid, di) is .Some(ditem) {
+                    if doc.as_str(ditem) is .Some(ds) { dbs.push(ds) }
+                    di = di + 1u64
+                }
+            }
+            cfg.tokens.push(ApiToken { token: tok, readonly: ro, databases: dbs })
             idx = idx + 1u64
         }
     }
@@ -340,13 +363,20 @@ priv fn apply_json_object(mut cfg: Config, mut cur: std.json.Cursor) fails { Err
                             if el_c.kind()? is .Object {
                                 let tok = ""
                                 let ro = false
+                                let dbs: Vec<str> = []
                                 while el_c.next_field()? is .Some(tf) {
                                     let tk = std.text.from_utf8_lossy(tf.key_raw)
                                     let tv = tf.value.kind()?
                                     if tk == "token" && (tv is .Str) { tok = tf.value.as_str()? }
                                     else if tk == "readonly" && (tv is .Bool) { ro = tf.value.as_bool()? }
+                                    else if tk == "databases" && (tv is .Array) {
+                                        let darr = tf.value
+                                        while darr.next_elem()? is .Some(del) {
+                                            if del.kind()? is .Str { dbs.push(del.as_str()?) }
+                                        }
+                                    }
                                 }
-                                cfg.tokens.push(ApiToken { token: tok, readonly: ro })
+                                cfg.tokens.push(ApiToken { token: tok, readonly: ro, databases: dbs })
                             }
                         }
                     }

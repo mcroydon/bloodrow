@@ -10,17 +10,35 @@ test "db name validation blocks traversal and accepts valid identifiers" {
     assert !is_valid_db_name("-leading")
 }
 
-test "SQL classifier separates reads, writes, and blocks ATTACH/DETACH/NUL" {
+test "SQL classifier separates reads, writes, and blocks tenant-escape & bypass payloads" {
     assert classify_sql("SELECT * FROM users WHERE id = ?") == .Read
+    assert classify_sql("SELECT 1;") == .Read
     assert classify_sql("  -- comment\n  WITH t AS (SELECT 1) SELECT * FROM t") == .Read
     assert classify_sql("PRAGMA table_info(users)") == .Read
+    assert classify_sql("PRAGMA user_version") == .Read
     assert classify_sql("INSERT INTO users(name) VALUES(?)") == .Write
     assert classify_sql("CREATE TABLE items(id INTEGER PRIMARY KEY)") == .Write
+    assert classify_sql("WITH x AS (SELECT 1) DELETE FROM users") == .Write
+    assert classify_sql("EXPLAIN INSERT INTO users VALUES (1)") == .Write
+    assert classify_sql("EXPLAIN SELECT * FROM users") == .Read
+
+    // Tenant isolation & security bypass regressions:
     assert classify_sql("ATTACH DATABASE '/etc/passwd' AS x") == .Blocked
+    assert classify_sql("-- '\nATTACH DATABASE '/tmp/pwn' AS pwn") == .Blocked
+    assert classify_sql("/* ' */ ATTACH DATABASE '/tmp/pwn' AS pwn") == .Blocked
+    assert classify_sql("DETACH DATABASE main") == .Blocked
     assert classify_sql("SELECT load_extension('evil.so')") == .Blocked
+    assert classify_sql("VACUUM INTO '/tmp/host_write.sqlite'") == .Blocked
+    assert classify_sql("SELECT 1; DROP TABLE users") == .Blocked
     assert classify_sql("PRAGMA journal_mode = OFF") == .Blocked
+    assert classify_sql("PRAGMA writable_schema(1)") == .Blocked
+    assert classify_sql("PRAGMA user_version(9)") == .Blocked
+    assert classify_sql("SELECT /* unclosed comment") == .Blocked
+    assert classify_sql("SELECT 'unclosed string") == .Blocked
+    assert classify_sql("") == .Blocked
     // Inside string literal is fine!
-    assert classify_sql("SELECT 'ATTACH is just text'") == .Read
+    assert classify_sql("SELECT 'ATTACH; VACUUM; -- safe literal'") == .Read
+    assert classify_sql("SELECT 'escaped '' quote '' still safe'") == .Read
 }
 
 test "query and batch JSON round-trip with Int, Real, Text, Null, Blob params" {
@@ -35,6 +53,32 @@ test "query and batch JSON round-trip with Int, Real, Text, Null, Blob params" {
     let enc = encode_query_request_json(req)
     let req2 = parse_query_request_json(std.bytes.of_str(enc))?
     assert req2.params.len() == 5u64
+}
+
+test "security.fuzz: malformed JSON, base64, bookmarks, and SQL inputs never trap" {
+    let bad_inputs: Vec<str> = [
+        "",
+        "{",
+        "[]",
+        "{\"sql\": 123}",
+        "{\"sql\": \"   \"}",
+        "{\"sql\":\"SELECT 1\",\"params\":[{}]}",
+        "{\"sql\":\"SELECT 1\",\"params\":[[1,2]]}",
+        "{\"statements\":[{\"sql\":\"\"}]}",
+        "null",
+        "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+        "\"unterminated",
+    ]
+    for i in 0u64..bad_inputs.len() {
+        let raw = std.bytes.of_str(bad_inputs[i])
+        let r1: Result<QueryRequest, Error> = try { .Ok(parse_query_request_json(raw)?) } catch { e => .Err(e) }
+        assert r1 is .Err(_)
+        let _ = classify_sql(bad_inputs[i])
+        let _ = parse_bookmark(bad_inputs[i], "app")
+        let _ = base64_decode(bad_inputs[i])
+    }
+    let bad_batch: Result<Vec<QueryRequest>, Error> = try { .Ok(parse_batch_request_json(std.bytes.of_str("{broken"))?) } catch { e => .Err(e) }
+    assert bad_batch is .Err(_)
 }
 
 test "HRW placement deterministically distributes databases across cluster nodes" {

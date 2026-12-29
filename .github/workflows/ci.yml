@@ -52,3 +52,6 @@ jobs:
 
       - name: Run live HTTP, C sqlite3 interop, TLS 1.3 & CLI conformance suite
         run: python3 tools/conformance/bloodrow_probe.py
+
+      - name: Run HTTP/1.1 Keep-Alive latency & throughput benchmark
+        run: python3 tools/bench/bloodrow_bench.py
