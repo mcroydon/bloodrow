@@ -147,12 +147,17 @@ def run_bench():
             lat_bat.append((time.perf_counter() - s0) * 1000.0)
         dt_bat = time.perf_counter() - t0
 
+        health = req(conn, "GET", "/health")
         conn.close()
+        hits = health.get("stmt_cache_hits", 0)
+        misses = health.get("stmt_cache_misses", 0)
+        assert hits >= 1000, f"expected >= 1000 prepared-statement LRU cache hits, got {hits} (misses={misses})"
         print("=== bloodrow Keep-Alive Benchmark ===")
         print(f"1. Point SELECT ({n_sel} reqs):        {n_sel/dt_sel:8.1f} req/s | p50={pct(lat_sel,0.50):.2f}ms p95={pct(lat_sel,0.95):.2f}ms p99={pct(lat_sel,0.99):.2f}ms")
         print(f"2. 200-Row SELECT ({n_scan} reqs):      {n_scan/dt_scan:8.1f} req/s | p50={pct(lat_scan,0.50):.2f}ms p95={pct(lat_scan,0.95):.2f}ms p99={pct(lat_scan,0.99):.2f}ms")
         print(f"3. Single INSERT ({n_wr} reqs):       {n_wr/dt_wr:8.1f} req/s | p50={pct(lat_wr,0.50):.2f}ms p95={pct(lat_wr,0.95):.2f}ms p99={pct(lat_wr,0.99):.2f}ms")
         print(f"4. 10-Stmt Batch ({n_bat}x10 rows):     {(n_bat*10)/dt_bat:8.1f} rows/s | p50={pct(lat_bat,0.50):.2f}ms p95={pct(lat_bat,0.95):.2f}ms p99={pct(lat_bat,0.99):.2f}ms")
+        print(f"5. Stmt LRU Cache:                     hits={hits} misses={misses} ({100.0 * hits / max(1, hits + misses):.1f}% hit rate)")
     finally:
         proc.terminate()
         try:

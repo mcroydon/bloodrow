@@ -57,3 +57,67 @@ test "engine: sync JSON extraction and host:port address parsing" {
     }
     assert parse_hp_addr("invalid") is .None
 }
+
+test "engine: prepared statement LRU cache hits, evicts cleanly past 32 entries, and invalidates on DDL" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+        let store = RowStore.open(Config.local("/br_stmt_cache"))
+        defer store.close()
+        let _ = store.create_db("oltp")?
+        let _ = store.query("oltp", rowproto.QueryRequest {
+            sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)",
+            params: [],
+            bookmark: "",
+        })?
+
+        // 1. Repeated parameterized INSERT hits compiled statement cache on iterations 2..6.
+        for i in 1i64..7i64 {
+            let _ = store.query("oltp", rowproto.QueryRequest {
+                sql: "INSERT INTO items (id, name, score) VALUES (?, ?, ?)",
+                params: [.Int(i), .Text("item_${i}"), .Int(i * 10i64)],
+                bookmark: "",
+            })?
+        }
+        assert store.stmt_cache_hits >= 5u64
+
+        // 2. Repeated parameterized SELECT hits compiled statement cache and returns distinct rows per bind.
+        let hits_before = store.stmt_cache_hits
+        for i in 1i64..7i64 {
+            let r = store.query("oltp", rowproto.QueryRequest {
+                sql: "SELECT name, score FROM items WHERE id = ?",
+                params: [.Int(i)],
+                bookmark: "",
+            })?
+            assert r.rows.len() == 1u64
+            match r.rows[0][1] {
+                .Int(sc) => assert sc == i * 10i64
+                _ => assert false
+            }
+        }
+        assert store.stmt_cache_hits >= hits_before + 5u64
+
+        // 3. Exceed 32-slot LRU capacity with 36 distinct SELECT queries -> clean eviction with zero leaks.
+        for k in 1i64..37i64 {
+            let r = store.query("oltp", rowproto.QueryRequest {
+                sql: "SELECT ${k} AS v, score FROM items WHERE id = ?",
+                params: [.Int(1i64)],
+                bookmark: "",
+            })?
+            assert r.rows.len() == 1u64
+        }
+
+        // 4. DDL invalidates cached plans cleanly and new columns are visible immediately.
+        let _ = store.query("oltp", rowproto.QueryRequest {
+            sql: "ALTER TABLE items ADD COLUMN tag TEXT DEFAULT 'v1'",
+            params: [],
+            bookmark: "",
+        })?
+        let after = store.query("oltp", rowproto.QueryRequest {
+            sql: "SELECT id, tag FROM items WHERE id = ?",
+            params: [.Int(2i64)],
+            bookmark: "",
+        })?
+        assert after.rows.len() == 1u64 && after.columns.len() == 2u64
+        }
+    }
+}

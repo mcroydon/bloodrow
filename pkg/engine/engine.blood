@@ -5,6 +5,7 @@
 namespace rowstore;
 
 priv const MAX_POOL_SLOTS: u64 = 64u64
+priv const STMT_CACHE_CAP: u64 = 32u64
 
 @derive(Copy, Eq)
 pub enum Error {
@@ -92,6 +93,8 @@ pub struct Stats {
     pub bloodpact_nodes: u64
     pub pool_hits: u64
     pub pool_misses: u64
+    pub stmt_cache_hits: u64
+    pub stmt_cache_misses: u64
 }
 
 priv struct DbEntry {
@@ -102,15 +105,282 @@ priv struct DbEntry {
     snapshots: Vec<SnapshotInfo>
 }
 
+priv linear enum StmtSlot {
+    Empty
+    Ready(bsqlite.Statement)
+}
+
+priv fn finish_stmt_quiet(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match move st.finish(mut db) {
+        .Closed => {}
+        .Failed(_) => {}
+        .WrongOwner(orphan) => bsqlite.internal.release_statement(move orphan)
+    }
+}
+
+priv fn stmt_slot_close(move slot: StmtSlot, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match move slot {
+        .Empty => {}
+        .Ready(st) => finish_stmt_quiet(move st, mut db)
+    }
+}
+
+priv fn stmt_slot_replace(mut slot: StmtSlot, move next: StmtSlot, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut slot, move next)
+    stmt_slot_close(move old, mut db)
+}
+
+priv linear struct PooledHandle {
+    db: bsqlite.Database
+    stmt_sqls: Vec<str>
+    stmt_used: Vec<u64>
+    stmt_slots: Vec<StmtSlot>
+    clock: u64
+}
+
+priv fn PooledHandle.new(move db: bsqlite.Database) -> PooledHandle {
+    let sqls: Vec<str> = Vec.with_capacity(STMT_CACHE_CAP)
+    let used: Vec<u64> = Vec.with_capacity(STMT_CACHE_CAP)
+    let slots = Vec.new_linear<StmtSlot>()
+    for _ in 0u64..STMT_CACHE_CAP {
+        sqls.push("")
+        used.push(0u64)
+        slots.push_linear(StmtSlot.Empty)
+    }
+    PooledHandle { db: move db, stmt_sqls: sqls, stmt_used: used, stmt_slots: move slots, clock: 0u64 }
+}
+
+priv fn PooledHandle.clear_stmt_cache(mut this: PooledHandle) needs { std.sys.Fs } {
+    for i in 0u64..STMT_CACHE_CAP {
+        if !this.stmt_sqls[i].is_empty() {
+            this.stmt_sqls[i] = ""
+            this.stmt_used[i] = 0u64
+            stmt_slot_replace(mut this.stmt_slots[i], StmtSlot.Empty, mut this.db)
+        }
+    }
+}
+
+priv fn pooled_handle_close(move h: PooledHandle) needs { std.sys.Fs } {
+    let PooledHandle { db, stmt_slots, .. } = move h
+    Vec.drain_with(move stmt_slots) { move s => stmt_slot_close(move s, mut db) }
+    db.close()
+}
+
+priv fn sql_is_cacheable(sql: str) -> bool {
+    let b = std.bytes.of_str(sql)
+    if b.is_empty() || b.len() > 4096u64 { return false }
+    let i = 0u64
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+        i = i + 1u64
+    }
+    let start = i
+    while i < b.len() && ((b[i] >= 65u8 && b[i] <= 90u8) || (b[i] >= 97u8 && b[i] <= 122u8)) {
+        i = i + 1u64
+    }
+    if i == start { return false }
+    let kw_b: Vec<u8> = Vec.with_capacity(i - start)
+    for k in start..i {
+        let c = b[k]
+        if c >= 97u8 && c <= 122u8 { kw_b.push(c - 32u8) } else { kw_b.push(c) }
+    }
+    let kw = std.text.from_utf8_lossy(kw_b)
+    kw == "SELECT" || kw == "INSERT" || kw == "UPDATE" || kw == "DELETE" || kw == "REPLACE" || kw == "WITH" || kw == "VALUES"
+}
+
+priv fn PooledHandle.take_cached_stmt(mut this: PooledHandle, sql: str) -> (Option<u64>, Option<bsqlite.Statement>) {
+    for i in 0u64..STMT_CACHE_CAP {
+        if this.stmt_sqls[i] == sql {
+            this.stmt_sqls[i] = ""
+            let taken = std.mem.replace(mut this.stmt_slots[i], StmtSlot.Empty)
+            match move taken {
+                .Ready(st) => return (.Some(i), .Some(move st))
+                .Empty => return (.None, .None)
+            }
+        }
+    }
+    (.None, .None)
+}
+
+priv fn PooledHandle.store_cached_stmt(mut this: PooledHandle, preferred_slot: Option<u64>, sql: str, move st: bsqlite.Statement) needs { std.sys.Fs } {
+    this.clock = this.clock + 1u64
+    let idx = match preferred_slot {
+        .Some(s) => s
+        .None => {
+            let free_opt: Option<u64> = for i in 0u64..STMT_CACHE_CAP {
+                if this.stmt_sqls[i].is_empty() { break .Some(i) }
+            } else {
+                .None
+            }
+            match free_opt {
+                .Some(fi) => fi
+                .None => {
+                    let lru_i = 0u64
+                    let lru_t = this.stmt_used[0]
+                    for i in 1u64..STMT_CACHE_CAP {
+                        if this.stmt_used[i] < lru_t {
+                            lru_t = this.stmt_used[i]
+                            lru_i = i
+                        }
+                    }
+                    lru_i
+                }
+            }
+        }
+    }
+    this.stmt_sqls[idx] = sql.clone()
+    this.stmt_used[idx] = this.clock
+    stmt_slot_replace(mut this.stmt_slots[idx], StmtSlot.Ready(move st), mut this.db)
+}
+
+priv fn run_prepared_read(
+    mut st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    params: [bsqlite.OwnedVal],
+    max_rows: u64,
+) -> (Vec<str>, Vec<Vec<rowproto.SqlVal>>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.clear_bindings()?
+    if params.len() != st.parameter_count().to_u64() { fail bsqlite.Error.Usage }
+    for pi in 0u64..params.len() {
+        st.bind((pi + 1u64).to_u32(), params[pi])?
+    }
+    let cols: Vec<str> = []
+    let described = false
+    let ncols = 0u32
+    let rows: Vec<Vec<rowproto.SqlVal>> = []
+    while st.step(mut db)? == .Row {
+        if !described {
+            ncols = st.column_count()
+            for c in 0u32..ncols {
+                cols.push(std.text.from_utf8_lossy(st.column_name(c)?))
+            }
+            described = true
+        }
+        if rows.len() < max_rows {
+            let rv: Vec<rowproto.SqlVal> = Vec.with_capacity(ncols.to_u64())
+            for c in 0u32..ncols {
+                rv.push(from_bsqlite_val(st.column(c)?.to_owned()))
+            }
+            rows.push(rv)
+        } else {
+            break
+        }
+    }
+    if !described {
+        ncols = st.column_count()
+        for c in 0u32..ncols {
+            cols.push(std.text.from_utf8_lossy(st.column_name(c)?))
+        }
+    }
+    st.reset(mut db)?
+    (cols, rows)
+}
+
+priv fn PooledHandle.exec_cached_read(
+    mut this: PooledHandle,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+    max_rows: u64,
+) -> (Vec<str>, Vec<Vec<rowproto.SqlVal>>, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !sql_is_cacheable(sql) {
+        let rs = this.db.query_params(sql, params)?
+        let cols: Vec<str> = Vec.with_capacity(rs.columns.len())
+        for c in 0u64..rs.columns.len() { cols.push(rs.columns[c].name.clone()) }
+        let max_r = if rs.rows.len() > max_rows { max_rows } else { rs.rows.len() }
+        let rows: Vec<Vec<rowproto.SqlVal>> = Vec.with_capacity(max_r)
+        for r in 0u64..max_r {
+            let rv: Vec<rowproto.SqlVal> = Vec.with_capacity(rs.rows[r].vals.len())
+            for c in 0u64..rs.rows[r].vals.len() { rv.push(from_bsqlite_val(rs.rows[r].vals[c])) }
+            rows.push(rv)
+        }
+        return (cols, rows, false)
+    }
+
+    let (slot_opt, cached_opt) = this.take_cached_stmt(sql)
+    let hit = cached_opt.is_some()
+    let st = match move cached_opt {
+        .Some(s) => move s
+        .None => this.db.prepare(sql)?
+    }
+    let res: Result<(Vec<str>, Vec<Vec<rowproto.SqlVal>>), bsqlite.Error> = try {
+        .Ok(run_prepared_read(mut st, mut this.db, params, max_rows)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok((cols, rows)) => {
+            this.store_cached_stmt(slot_opt, sql, move st)
+            (cols, rows, hit)
+        }
+        .Err(e) => {
+            finish_stmt_quiet(move st, mut this.db)
+            fail e
+        }
+    }
+}
+
+priv fn run_prepared_write(
+    mut st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    params: [bsqlite.OwnedVal],
+) -> (i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.clear_bindings()?
+    if params.len() != st.parameter_count().to_u64() { fail bsqlite.Error.Usage }
+    for pi in 0u64..params.len() {
+        st.bind((pi + 1u64).to_u32(), params[pi])?
+    }
+    while st.step(mut db)? == .Row { () }
+    let ch = db.changes()
+    let lid = db.last_insert_rowid()
+    st.reset(mut db)?
+    (ch, lid)
+}
+
+priv fn PooledHandle.exec_cached_write(
+    mut this: PooledHandle,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> (i64, i64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !sql_is_cacheable(sql) {
+        let ch = if params.is_empty() {
+            let out = this.db.exec(sql)?
+            out.changes
+        } else {
+            this.db.exec_params(sql, params)?
+        }
+        let lid = this.db.last_insert_rowid()
+        // Invalidate cached plans after DDL so schema changes never retain stale slots.
+        this.clear_stmt_cache()
+        return (ch, lid, false)
+    }
+
+    let (slot_opt, cached_opt) = this.take_cached_stmt(sql)
+    let hit = cached_opt.is_some()
+    let st = match move cached_opt {
+        .Some(s) => move s
+        .None => this.db.prepare(sql)?
+    }
+    let res: Result<(i64, i64), bsqlite.Error> = try {
+        .Ok(run_prepared_write(mut st, mut this.db, params)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok((ch, lid)) => {
+            this.store_cached_stmt(slot_opt, sql, move st)
+            (ch, lid, hit)
+        }
+        .Err(e) => {
+            finish_stmt_quiet(move st, mut this.db)
+            fail e
+        }
+    }
+}
+
 priv linear enum PoolSlot {
     Empty
-    Open(bsqlite.Database)
+    Open(PooledHandle)
 }
 
 priv fn pool_slot_close(move slot: PoolSlot) needs { std.sys.Fs } {
     match move slot {
         .Empty => {}
-        .Open(db) => db.close()
+        .Open(h) => pooled_handle_close(move h)
     }
 }
 
@@ -135,6 +405,8 @@ pub linear struct RowStore {
     pub b4_uploads_total: u64
     pub pool_hits: u64
     pub pool_misses: u64
+    pub stmt_cache_hits: u64
+    pub stmt_cache_misses: u64
 }
 
 priv fn ensure_dir(path: str) needs { std.sys.Fs } {
@@ -175,6 +447,8 @@ pub fn RowStore.open(config: Config) -> RowStore needs { std.sys.Fs, std.sys.Ran
         b4_uploads_total: 0u64,
         pool_hits: 0u64,
         pool_misses: 0u64,
+        stmt_cache_hits: 0u64,
+        stmt_cache_misses: 0u64,
     }
     if !config.data_dir.is_empty() {
         ensure_dir(config.data_dir)
@@ -206,6 +480,8 @@ pub fn RowStore.stats(this: RowStore) -> Stats {
         bloodpact_nodes: this.config.bloodpact_addrs.len(),
         pool_hits: this.pool_hits,
         pool_misses: this.pool_misses,
+        stmt_cache_hits: this.stmt_cache_hits,
+        stmt_cache_misses: this.stmt_cache_misses,
     }
 }
 
@@ -250,19 +526,19 @@ priv fn RowStore.evict_handle(mut this: RowStore, db_name: str) needs { std.sys.
     }
 }
 
-/// Takes an open, healthy `bsqlite.Database` handle for `db_name` from the pool (or opens it once).
-priv fn RowStore.take_handle(mut this: RowStore, db_name: str) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+/// Takes an open, healthy `PooledHandle` (database + prepared statement LRU cache) from the pool.
+priv fn RowStore.take_handle(mut this: RowStore, db_name: str) -> PooledHandle needs { std.sys.Fs } fails { Error } {
     for i in 0u64..MAX_POOL_SLOTS {
         if this.pool_names[i] == db_name {
             this.pool_names[i] = ""
             let taken = std.mem.replace(mut this.pool_slots[i], PoolSlot.Empty)
             match move taken {
-                .Open(db) => {
-                    if !db.is_poisoned() {
+                .Open(h) => {
+                    if !h.db.is_poisoned() {
                         this.pool_hits = this.pool_hits + 1u64
-                        return move db
+                        return move h
                     }
-                    db.close()
+                    pooled_handle_close(move h)
                 }
                 .Empty => {}
             }
@@ -280,13 +556,13 @@ priv fn RowStore.take_handle(mut this: RowStore, db_name: str) -> bsqlite.Databa
         let _p3: Option<bsqlite.Error> = try { let _ = db.exec("PRAGMA max_page_count = ${max_pg}")?; .None } catch { e => .Some(e) }
     }
     this.pool_misses = this.pool_misses + 1u64
-    move db
+    PooledHandle.new(move db)
 }
 
-/// Returns a `bsqlite.Database` handle to the pool (or closes it immediately if poisoned).
-priv fn RowStore.put_handle(mut this: RowStore, db_name: str, move db: bsqlite.Database) needs { std.sys.Fs } {
-    if db.is_poisoned() {
-        db.close()
+/// Returns a `PooledHandle` to the pool (or closes it immediately if poisoned).
+priv fn RowStore.put_handle(mut this: RowStore, db_name: str, move h: PooledHandle) needs { std.sys.Fs } {
+    if h.db.is_poisoned() {
+        pooled_handle_close(move h)
         return
     }
     let free_slot: Option<u64> = for i in 0u64..MAX_POOL_SLOTS {
@@ -303,7 +579,7 @@ priv fn RowStore.put_handle(mut this: RowStore, db_name: str, move db: bsqlite.D
         }
     }
     this.pool_names[idx] = db_name.clone()
-    pool_slot_replace(mut this.pool_slots[idx], PoolSlot.Open(move db))
+    pool_slot_replace(mut this.pool_slots[idx], PoolSlot.Open(move h))
 }
 
 /// Creates a brand-new isolated SQLite 3 database file (`<data_dir>/dbs/<name>.sqlite`).
@@ -445,31 +721,22 @@ pub fn RowStore.query(
     let owned_params = to_bsqlite_params(req.params)
 
     if kind == .Read {
-        let db = this.take_handle(db_name)?
-        let rs_res: Result<bsqlite.RowSet, bsqlite.Error> = try {
-            .Ok(db.query_params(req.sql, owned_params)?)
+        let h = this.take_handle(db_name)?
+        let rs_res: Result<(Vec<str>, Vec<Vec<rowproto.SqlVal>>, bool), bsqlite.Error> = try {
+            .Ok(h.exec_cached_read(req.sql, owned_params, rowproto.MAX_ROWS_PER_QUERY)?)
         } catch { e => .Err(e) }
-        this.put_handle(db_name, move db)
-        let rs = match rs_res {
+        this.put_handle(db_name, move h)
+        let (cols, rows, hit) = match rs_res {
             .Ok(r) => r
             .Err(_) => fail Error.SqlError
         }
+        if hit { this.stmt_cache_hits = this.stmt_cache_hits + 1u64 } else { this.stmt_cache_misses = this.stmt_cache_misses + 1u64 }
         let dt_us = (std.sys.Clock.now() - t0) / 1_000u64
         if this.config.query_timeout_ms > 0u64 && (dt_us / 1_000u64) > this.config.query_timeout_ms {
             fail Error.QueryTimeout
         }
         this.queries_total = this.queries_total + 1u64
-        let cols: Vec<str> = Vec.with_capacity(rs.columns.len())
-        for c in 0u64..rs.columns.len() { cols.push(rs.columns[c].name.clone()) }
-        let max_r = if rs.rows.len() > rowproto.MAX_ROWS_PER_QUERY { rowproto.MAX_ROWS_PER_QUERY } else { rs.rows.len() }
-        let rows: Vec<Vec<rowproto.SqlVal>> = Vec.with_capacity(max_r)
-        for r in 0u64..max_r {
-            let rv: Vec<rowproto.SqlVal> = Vec.with_capacity(rs.rows[r].vals.len())
-            for c in 0u64..rs.rows[r].vals.len() {
-                rv.push(from_bsqlite_val(rs.rows[r].vals[c]))
-            }
-            rows.push(rv)
-        }
+        let max_r = rows.len()
         return rowproto.QueryResult {
             columns: cols,
             rows,
@@ -519,29 +786,23 @@ pub fn RowStore.query(
             this.evict_handle(db_name)
             let before_bytes: Vec<u8> = try { std.sys.Fs.read(this.db_file_path(db_name))? } catch { std.sys.IoError { .. } => [] }
             let next_s = cur_seq + 1u64
-            let db = this.take_handle(db_name)?
-            let wf_res: Result<(i64, i64), bsqlite.Error> = try {
-                let _ = db.exec("BEGIN IMMEDIATE")?
-                let ch = if owned_params.is_empty() {
-                    let out = db.exec(req.sql)?
-                    out.changes
-                } else {
-                    db.exec_params(req.sql, owned_params)?
-                }
-                let lid = db.last_insert_rowid()
-                let _ = db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
-                let _ = db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(next_s.to_i64())])?
-                let _ = db.exec("COMMIT")?
-                .Ok((ch, lid))
+            let h = this.take_handle(db_name)?
+            let wf_res: Result<(i64, i64, bool), bsqlite.Error> = try {
+                let _ = h.db.exec("BEGIN IMMEDIATE")?
+                let (ch, lid, hit) = h.exec_cached_write(req.sql, owned_params)?
+                let _ = h.db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
+                let _ = h.db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(next_s.to_i64())])?
+                let _ = h.db.exec("COMMIT")?
+                .Ok((ch, lid, hit))
             } catch {
                 e => {
-                    let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+                    let _rb: Option<bsqlite.Error> = try { let _ = h.db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
                     .Err(e)
                 }
             }
-            this.put_handle(db_name, move db)
-            let (ch, lid) = match wf_res {
-                .Ok(pair) => pair
+            this.put_handle(db_name, move h)
+            let (ch, lid, wf_hit) = match wf_res {
+                .Ok(triple) => triple
                 .Err(_) => {
                     if this.config.max_db_bytes > 0u64 && db_total_disk_bytes(this.db_file_path(db_name)) >= this.config.max_db_bytes {
                         fail Error.QuotaExceeded
@@ -549,6 +810,7 @@ pub fn RowStore.query(
                     fail Error.SqlError
                 }
             }
+            if wf_hit { this.stmt_cache_hits = this.stmt_cache_hits + 1u64 } else { this.stmt_cache_misses = this.stmt_cache_misses + 1u64 }
 
             this.evict_handle(db_name)
             let after_bytes = try { std.sys.Fs.read(this.db_file_path(db_name))? } catch { std.sys.IoError { .. } => fail Error.IoError }
@@ -578,52 +840,48 @@ pub fn RowStore.query(
             }
         }
 
-        let db = this.take_handle(db_name)?
+        let h = this.take_handle(db_name)?
 
         // Phase 1: Execute SQL inside BEGIN IMMEDIATE (validates constraints without committing yet).
-        let p1_res: Result<(i64, i64), bsqlite.Error> = try {
-            if distributed { let _ = db.exec("BEGIN IMMEDIATE")? }
-            let ch = if owned_params.is_empty() {
-                let out = db.exec(req.sql)?
-                out.changes
-            } else {
-                db.exec_params(req.sql, owned_params)?
-            }
-            .Ok((ch, db.last_insert_rowid()))
+        let p1_res: Result<(i64, i64, bool), bsqlite.Error> = try {
+            if distributed { let _ = h.db.exec("BEGIN IMMEDIATE")? }
+            let (ch, lid, hit) = h.exec_cached_write(req.sql, owned_params)?
+            .Ok((ch, lid, hit))
         } catch {
             e => {
                 if distributed {
-                    let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+                    let _rb: Option<bsqlite.Error> = try { let _ = h.db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
                 }
                 .Err(e)
             }
         }
-        let (ch, lid) = match p1_res {
-            .Ok(pair) => pair
+        let (ch, lid, p1_hit) = match p1_res {
+            .Ok(triple) => triple
             .Err(_) => {
-                this.put_handle(db_name, move db)
+                this.put_handle(db_name, move h)
                 if this.config.max_db_bytes > 0u64 && db_total_disk_bytes(this.db_file_path(db_name)) >= this.config.max_db_bytes {
                     fail Error.QuotaExceeded
                 }
                 fail Error.SqlError
             }
         }
+        if p1_hit { this.stmt_cache_hits = this.stmt_cache_hits + 1u64 } else { this.stmt_cache_misses = this.stmt_cache_misses + 1u64 }
 
         // Phase 2: Fence in `bloodpact` CAS before COMMIT; record atomic `_bloodrow_meta.seq` inside same txn!
         if distributed {
             match bp_append_replicated_op(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, cur_seq, op_json) {
                 .Some(ns) => {
                     let c_err: Option<bsqlite.Error> = try {
-                        let _ = db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
-                        let _ = db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(ns.to_i64())])?
-                        let _ = db.exec("COMMIT")?
+                        let _ = h.db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
+                        let _ = h.db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(ns.to_i64())])?
+                        let _ = h.db.exec("COMMIT")?
                         .None
                     } catch { ce => .Some(ce) }
                     if c_err.is_some() {
-                        db.close()
+                        pooled_handle_close(move h)
                         fail Error.IoError
                     }
-                    this.put_handle(db_name, move db)
+                    this.put_handle(db_name, move h)
                     this.replications_total = this.replications_total + 1u64
                     final_changes = ch
                     final_last_id = lid
@@ -631,8 +889,8 @@ pub fn RowStore.query(
                     break
                 }
                 .None => {
-                    let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
-                    this.put_handle(db_name, move db)
+                    let _rb: Option<bsqlite.Error> = try { let _ = h.db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+                    this.put_handle(db_name, move h)
                     if attempt < attempts {
                         this.sync_from_bloodpact(db_name)?
                         continue
@@ -641,7 +899,7 @@ pub fn RowStore.query(
                 }
             }
         } else {
-            this.put_handle(db_name, move db)
+            this.put_handle(db_name, move h)
             final_changes = ch
             final_last_id = lid
             final_seq = cur_seq + 1u64
@@ -737,13 +995,15 @@ pub fn RowStore.batch(
         } else {
             []
         }
-        let db = this.take_handle(db_name)?
+        let h = this.take_handle(db_name)?
         let results: Vec<rowproto.QueryResult> = Vec.with_capacity(stmts.len())
         let node_nm = this.config.node_name.clone()
         let timed_out = false
+        let batch_hits = 0u64
+        let batch_misses = 0u64
 
         let ok = try {
-            if has_write { let _ = db.exec("BEGIN IMMEDIATE")? }
+            if has_write { let _ = h.db.exec("BEGIN IMMEDIATE")? }
             for i in 0u64..stmts.len() {
                 if this.config.query_timeout_ms > 0u64 && ((std.sys.Clock.now() - batch_t0) / 1_000_000u64) > this.config.query_timeout_ms {
                     timed_out = true
@@ -754,16 +1014,9 @@ pub fn RowStore.batch(
                 let kind = rowproto.classify_sql(s.sql)
                 let p = to_bsqlite_params(s.params)
                 if kind == .Read {
-                    let rs = db.query_params(s.sql, p)?
-                    let cols: Vec<str> = Vec.with_capacity(rs.columns.len())
-                    for c in 0u64..rs.columns.len() { cols.push(rs.columns[c].name.clone()) }
-                    let max_r = if rs.rows.len() > rowproto.MAX_ROWS_PER_QUERY { rowproto.MAX_ROWS_PER_QUERY } else { rs.rows.len() }
-                    let rows: Vec<Vec<rowproto.SqlVal>> = Vec.with_capacity(max_r)
-                    for r in 0u64..max_r {
-                        let rv: Vec<rowproto.SqlVal> = Vec.with_capacity(rs.rows[r].vals.len())
-                        for c in 0u64..rs.rows[r].vals.len() { rv.push(from_bsqlite_val(rs.rows[r].vals[c])) }
-                        rows.push(rv)
-                    }
+                    let (cols, rows, hit) = h.exec_cached_read(s.sql, p, rowproto.MAX_ROWS_PER_QUERY)?
+                    if hit { batch_hits = batch_hits + 1u64 } else { batch_misses = batch_misses + 1u64 }
+                    let max_r = rows.len()
                     results.push(rowproto.QueryResult {
                         columns: cols,
                         rows,
@@ -774,13 +1027,8 @@ pub fn RowStore.batch(
                         },
                     })
                 } else {
-                    let ch = if p.is_empty() {
-                        let o = db.exec(s.sql)?
-                        o.changes
-                    } else {
-                        db.exec_params(s.sql, p)?
-                    }
-                    let lid = db.last_insert_rowid()
+                    let (ch, lid, hit) = h.exec_cached_write(s.sql, p)?
+                    if hit { batch_hits = batch_hits + 1u64 } else { batch_misses = batch_misses + 1u64 }
                     results.push(rowproto.QueryResult {
                         columns: [],
                         rows: [],
@@ -795,33 +1043,35 @@ pub fn RowStore.batch(
             }
             if timed_out {
                 if has_write {
-                    let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+                    let _rb: Option<bsqlite.Error> = try { let _ = h.db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
                 }
                 false
             } else if use_wal_frames {
                 let next_s = cur_seq + 1u64
-                let _ = db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
-                let _ = db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(next_s.to_i64())])?
-                let _ = db.exec("COMMIT")?
+                let _ = h.db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
+                let _ = h.db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(next_s.to_i64())])?
+                let _ = h.db.exec("COMMIT")?
                 true
             } else {
-                if has_write && !distributed { let _ = db.exec("COMMIT")? }
+                if has_write && !distributed { let _ = h.db.exec("COMMIT")? }
                 true
             }
         } catch {
             _ => {
                 if has_write {
-                    let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+                    let _rb: Option<bsqlite.Error> = try { let _ = h.db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
                 }
                 false
             }
         }
+        this.stmt_cache_hits = this.stmt_cache_hits + batch_hits
+        this.stmt_cache_misses = this.stmt_cache_misses + batch_misses
         if timed_out {
-            this.put_handle(db_name, move db)
+            this.put_handle(db_name, move h)
             fail Error.QueryTimeout
         }
         if !ok {
-            this.put_handle(db_name, move db)
+            this.put_handle(db_name, move h)
             if has_write && this.config.max_db_bytes > 0u64 && db_total_disk_bytes(this.db_file_path(db_name)) >= this.config.max_db_bytes {
                 fail Error.QuotaExceeded
             }
@@ -829,7 +1079,7 @@ pub fn RowStore.batch(
         }
 
         if use_wal_frames {
-            this.put_handle(db_name, move db)
+            this.put_handle(db_name, move h)
             this.evict_handle(db_name)
             let after_bytes = try { std.sys.Fs.read(this.db_file_path(db_name))? } catch { std.sys.IoError { .. } => fail Error.IoError }
             if this.config.max_db_bytes > 0u64 && after_bytes.len() > this.config.max_db_bytes {
@@ -859,24 +1109,24 @@ pub fn RowStore.batch(
             match bp_append_replicated_op(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name, cur_seq, op_json) {
                 .Some(ns) => {
                     let c_err: Option<bsqlite.Error> = try {
-                        let _ = db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
-                        let _ = db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(ns.to_i64())])?
-                        let _ = db.exec("COMMIT")?
+                        let _ = h.db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
+                        let _ = h.db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(ns.to_i64())])?
+                        let _ = h.db.exec("COMMIT")?
                         .None
                     } catch { ce => .Some(ce) }
                     if c_err.is_some() {
-                        db.close()
+                        pooled_handle_close(move h)
                         fail Error.IoError
                     }
-                    this.put_handle(db_name, move db)
+                    this.put_handle(db_name, move h)
                     this.replications_total = this.replications_total + 1u64
                     final_seq = ns
                     final_results = results
                     break
                 }
                 .None => {
-                    let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
-                    this.put_handle(db_name, move db)
+                    let _rb: Option<bsqlite.Error> = try { let _ = h.db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+                    this.put_handle(db_name, move h)
                     if attempt < attempts {
                         this.sync_from_bloodpact(db_name)?
                         continue
@@ -885,7 +1135,7 @@ pub fn RowStore.batch(
                 }
             }
         } else {
-            this.put_handle(db_name, move db)
+            this.put_handle(db_name, move h)
             if has_write { final_seq = cur_seq + 1u64 }
             final_results = results
             break
@@ -1109,24 +1359,24 @@ priv fn RowStore.apply_replicated_local(
     stmts: Vec<rowproto.QueryRequest>,
     seq: u64,
 ) needs { std.sys.Fs } fails { Error } {
-    let db = this.take_handle(db_name)?
+    let h = this.take_handle(db_name)?
     let ok = try {
-        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = h.db.exec("BEGIN IMMEDIATE")?
         for i in 0u64..stmts.len() {
             let p = to_bsqlite_params(stmts[i].params)
-            if p.is_empty() { let _ = db.exec(stmts[i].sql)? } else { let _ = db.exec_params(stmts[i].sql, p)? }
+            let _ = h.exec_cached_write(stmts[i].sql, p)?
         }
-        let _ = db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
-        let _ = db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(seq.to_i64())])?
-        let _ = db.exec("COMMIT")?
+        let _ = h.db.exec("CREATE TABLE IF NOT EXISTS _bloodrow_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
+        let _ = h.db.exec_params("INSERT OR REPLACE INTO _bloodrow_meta (k, v) VALUES ('seq', ?)", [.Int(seq.to_i64())])?
+        let _ = h.db.exec("COMMIT")?
         true
     } catch {
         _ => {
-            let _rb: Option<bsqlite.Error> = try { let _ = db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
+            let _rb: Option<bsqlite.Error> = try { let _ = h.db.exec("ROLLBACK")?; .None } catch { re => .Some(re) }
             false
         }
     }
-    this.put_handle(db_name, move db)
+    this.put_handle(db_name, move h)
     if !ok { fail Error.SqlError }
 }
 
