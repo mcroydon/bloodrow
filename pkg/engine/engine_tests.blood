@@ -59,7 +59,7 @@ test "engine: sync JSON extraction and host:port address parsing" {
 }
 
 test "engine: prepared statement LRU cache hits, evicts cleanly past 32 entries, and invalidates on DDL" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited } {
         provide { std.sys.MemFs } {
         let store = RowStore.open(Config.local("/br_stmt_cache"))
         defer store.close()

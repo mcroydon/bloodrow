@@ -50,7 +50,6 @@ def run_ssl(args):
 
 
 def make_ca_and_certs(d, prefix="ca"):
-    ca_key_raw = os.path.join(d, f"{prefix}_raw.key")
     ca_key = os.path.join(d, f"{prefix}.key")
     ca_crt = os.path.join(d, f"{prefix}.crt")
     ca_cfg = os.path.join(d, f"{prefix}.cnf")
@@ -62,12 +61,10 @@ def make_ca_and_certs(d, prefix="ca"):
             "keyUsage=critical,keyCertSign,cRLSign\n"
             "subjectKeyIdentifier=hash\n"
         )
-    run_ssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", ca_key_raw])
-    run_ssl(["pkcs8", "-topk8", "-nocrypt", "-in", ca_key_raw, "-out", ca_key])
-    run_ssl(["req", "-x509", "-new", "-sha256", "-key", ca_key, "-days", "2", "-config", ca_cfg, "-out", ca_crt])
+    run_ssl(["genpkey", "-algorithm", "ED25519", "-out", ca_key])
+    run_ssl(["req", "-x509", "-new", "-key", ca_key, "-days", "2", "-config", ca_cfg, "-out", ca_crt])
 
     def issue(name):
-        k_raw = os.path.join(d, f"{name}_raw.key")
         key = os.path.join(d, f"{name}.key")
         csr = os.path.join(d, f"{name}.csr")
         crt = os.path.join(d, f"{name}.crt")
@@ -75,16 +72,15 @@ def make_ca_and_certs(d, prefix="ca"):
         with open(ext, "w") as f:
             f.write(
                 "basicConstraints=CA:FALSE\n"
-                "keyUsage=digitalSignature,keyEncipherment\n"
+                "keyUsage=digitalSignature\n"
                 "extendedKeyUsage=serverAuth,clientAuth\n"
                 "subjectKeyIdentifier=hash\n"
                 "authorityKeyIdentifier=keyid,issuer\n"
                 "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
             )
-        run_ssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", k_raw])
-        run_ssl(["pkcs8", "-topk8", "-nocrypt", "-in", k_raw, "-out", key])
-        run_ssl(["req", "-new", "-sha256", "-key", key, "-subj", f"/CN={name}", "-out", csr])
-        run_ssl(["x509", "-req", "-sha256", "-days", "2", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial", "-extfile", ext, "-out", crt])
+        run_ssl(["genpkey", "-algorithm", "ED25519", "-out", key])
+        run_ssl(["req", "-new", "-key", key, "-subj", f"/CN={name}", "-out", csr])
+        run_ssl(["x509", "-req", "-days", "2", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial", "-extfile", ext, "-out", crt])
         return crt, key
 
     return ca_crt, issue
@@ -137,7 +133,7 @@ def mtls_http_json(port, ca_crt, client_crt, client_key, method, path, payload=N
             tf_path = tf.name
         try:
             sig_proc = subprocess.run(
-                ["openssl", "dgst", "-sha256", "-sign", client_key, tf_path],
+                ["openssl", "pkeyutl", "-sign", "-inkey", client_key, "-rawin", "-in", tf_path],
                 capture_output=True,
                 check=True,
             )
@@ -370,6 +366,26 @@ def main():
             "otel:w3c_traceparent_and_otlp_sqlite_span",
             got_span is not None and resp_tp.startswith(f"00-{trace_id}-") and attrs.get("db.system") == "sqlite",
             f"resp_tp={resp_tp!r} db.system={attrs.get('db.system')!r} batches={len(collected)}",
+        )
+
+        # 5. Verify HTTP/2 (`h2c` prior-knowledge) SQL query & AWS-LC health on Node 1
+        r_h2_hlth = subprocess.run(
+            ["curl", "-sS", "-i", "--http2-prior-knowledge", f"http://127.0.0.1:{p1}/_bloodrow/health"],
+            capture_output=True, text=True, timeout=5,
+        )
+        r_h2_q = subprocess.run(
+            [
+                "curl", "-sS", "-i", "--http2-prior-knowledge", "-X", "POST",
+                "-H", "Content-Type: application/json",
+                "--data", json.dumps({"sql": "SELECT 40 + 2 AS answer"}),
+                f"http://127.0.0.1:{p1}/v1/databases/{chosen_db}/query",
+            ],
+            capture_output=True, text=True, timeout=5,
+        )
+        check(
+            "h2c:sql_query_and_awslc_health",
+            ("HTTP/2 200" in r_h2_hlth.stdout) and ('"http2":true' in r_h2_hlth.stdout) and ('"crypto_backend":"blood-crypto-awslc"' in r_h2_hlth.stdout) and ("HTTP/2 200" in r_h2_q.stdout) and ("42" in r_h2_q.stdout),
+            f"health_h2={'HTTP/2 200' in r_h2_hlth.stdout} query_h2={'HTTP/2 200' in r_h2_q.stdout}",
         )
     finally:
         for p in procs:

@@ -294,7 +294,17 @@ priv struct SigV4Req {
     secret_key: str
 }
 
-priv fn b4_sigv4_headers(req: SigV4Req, body: [u8]) -> str needs { std.sys.Clock } {
+priv fn hmac_sha256_awslc(key: [u8], msg: [u8]) -> Option<[u8; 32]> needs { crypto.Crypto } {
+    let res: Result<[u8; 32], crypto.Error> = try {
+        .Ok(crypto.hmac.sha256(key, msg)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(mac) => .Some(mac)
+        .Err(_) => .None
+    }
+}
+
+priv fn b4_sigv4_headers(req: SigV4Req, body: [u8]) -> Option<str> needs { std.sys.Clock, crypto.Crypto } {
     let (amz_date, date_stamp) = format_amz_date_now()
     let payload_hash = rowproto.to_hex_lower(std.crypto.sha256(body))
     let canon_hdrs = "host:${req.host_hdr}\nx-amz-content-sha256:${payload_hash}\nx-amz-date:${amz_date}\n"
@@ -303,12 +313,13 @@ priv fn b4_sigv4_headers(req: SigV4Req, body: [u8]) -> str needs { std.sys.Clock
     let canon_hash = rowproto.to_hex_lower(std.crypto.sha256(std.bytes.of_str(canon_req)))
     let scope = "${date_stamp}/us-east-1/s3/aws4_request"
     let sts = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${canon_hash}"
-    let k_date = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${req.secret_key}"), std.bytes.of_str(date_stamp))
-    let k_reg = std.crypto.hmac_sha256(k_date, std.bytes.of_str("us-east-1"))
-    let k_svc = std.crypto.hmac_sha256(k_reg, std.bytes.of_str("s3"))
-    let k_sign = std.crypto.hmac_sha256(k_svc, std.bytes.of_str("aws4_request"))
-    let sig = rowproto.to_hex_lower(std.crypto.hmac_sha256(k_sign, std.bytes.of_str(sts)))
-    "x-amz-date: ${amz_date}\r\nx-amz-content-sha256: ${payload_hash}\r\nAuthorization: AWS4-HMAC-SHA256 Credential=${req.access_key}/${scope}, SignedHeaders=${signed_hdrs}, Signature=${sig}\r\n"
+    let .Some(k_date) = hmac_sha256_awslc(std.bytes.of_str("AWS4${req.secret_key}"), std.bytes.of_str(date_stamp)) else { return .None }
+    let .Some(k_reg) = hmac_sha256_awslc(k_date, std.bytes.of_str("us-east-1")) else { return .None }
+    let .Some(k_svc) = hmac_sha256_awslc(k_reg, std.bytes.of_str("s3")) else { return .None }
+    let .Some(k_sign) = hmac_sha256_awslc(k_svc, std.bytes.of_str("aws4_request")) else { return .None }
+    let .Some(sig_bytes) = hmac_sha256_awslc(k_sign, std.bytes.of_str(sts)) else { return .None }
+    let sig = rowproto.to_hex_lower(sig_bytes)
+    .Some("x-amz-date: ${amz_date}\r\nx-amz-content-sha256: ${payload_hash}\r\nAuthorization: AWS4-HMAC-SHA256 Credential=${req.access_key}/${scope}, SignedHeaders=${signed_hdrs}, Signature=${sig}\r\n")
 }
 
 /// Ensures the snapshot bucket exists in `b4` and uploads `<db>/<snap_id>.sqlite`.
@@ -317,17 +328,17 @@ priv fn b4_upload_snapshot(
     db: str,
     snap_id: str,
     data: [u8],
-) -> bool needs { std.sys.Clock, std.sys.Net } {
+) -> bool needs { std.sys.Clock, std.sys.Net, crypto.Crypto } {
     if target.endpoint.is_empty() || target.bucket.is_empty() { return false }
     let .Some((h, p)) = parse_hp_addr(target.endpoint) else { return false }
     let host_hdr = "${h}:${p}"
     // Ensure bucket exists (200 or 409 already exists are both fine).
     let empty: [u8; 0] = []
-    let b_hdrs = b4_sigv4_headers(SigV4Req { host_hdr: host_hdr.clone(), method: "PUT", path: "/${target.bucket}", access_key: target.access_key.clone(), secret_key: target.secret_key.clone() }, empty)
+    let .Some(b_hdrs) = b4_sigv4_headers(SigV4Req { host_hdr: host_hdr.clone(), method: "PUT", path: "/${target.bucket}", access_key: target.access_key.clone(), secret_key: target.secret_key.clone() }, empty) else { return false }
     let _ = http_exchange(HttpReq { addr: target.endpoint.clone(), method: "PUT", path: "/${target.bucket}", headers: b_hdrs }, empty)
 
     let obj_path = "/${target.bucket}/${db}/${snap_id}.sqlite"
-    let o_hdrs = b4_sigv4_headers(SigV4Req { host_hdr: host_hdr.clone(), method: "PUT", path: obj_path.clone(), access_key: target.access_key.clone(), secret_key: target.secret_key.clone() }, data)
+    let .Some(o_hdrs) = b4_sigv4_headers(SigV4Req { host_hdr: host_hdr.clone(), method: "PUT", path: obj_path.clone(), access_key: target.access_key.clone(), secret_key: target.secret_key.clone() }, data) else { return false }
     match http_exchange(HttpReq { addr: target.endpoint.clone(), method: "PUT", path: obj_path, headers: o_hdrs }, data) {
         .Some((code, _)) => code >= 200u16 && code < 300u16
         .None => false
@@ -339,13 +350,13 @@ priv fn b4_download_snapshot(
     target: B4Target,
     db: str,
     snap_id: str,
-) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net } {
+) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net, crypto.Crypto } {
     if target.endpoint.is_empty() || target.bucket.is_empty() { return .None }
     let .Some((h, p)) = parse_hp_addr(target.endpoint) else { return .None }
     let host_hdr = "${h}:${p}"
     let empty: [u8; 0] = []
     let obj_path = "/${target.bucket}/${db}/${snap_id}.sqlite"
-    let o_hdrs = b4_sigv4_headers(SigV4Req { host_hdr, method: "GET", path: obj_path.clone(), access_key: target.access_key.clone(), secret_key: target.secret_key.clone() }, empty)
+    let .Some(o_hdrs) = b4_sigv4_headers(SigV4Req { host_hdr, method: "GET", path: obj_path.clone(), access_key: target.access_key.clone(), secret_key: target.secret_key.clone() }, empty) else { return .None }
     match http_exchange(HttpReq { addr: target.endpoint.clone(), method: "GET", path: obj_path, headers: o_hdrs }, empty) {
         .Some((code, body)) => if code == 200u16 { .Some(body) } else { .None }
         .None => .None
@@ -368,7 +379,7 @@ pub struct ForwardReq {
 pub fn forward_http_request(
     req: ForwardReq,
     body: [u8],
-) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let auth_line = if req.auth_header.is_empty() { "" } else { "Authorization: ${req.auth_header}\r\n" }
     let ctok_line = if req.cluster_token.is_empty() { "" } else { "X-Bloodrow-Cluster-Token: ${req.cluster_token}\r\n" }
     let tp_line = if req.traceparent.is_empty() { "" } else { "traceparent: ${req.traceparent}\r\n" }

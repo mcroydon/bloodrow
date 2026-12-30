@@ -97,7 +97,29 @@ priv fn mtls_sig_alg_for_pubkey(pk: tls.PublicKey) -> tls.SigAlg {
     }
 }
 
-priv fn verify_mtls_proof(ca_pem: [u8], leaf_der: [u8], sig: [u8], nonce_hex: str, now_s: i64) -> bool {
+priv fn verify_cert_or_proof_sig(
+    alg: tls.SigAlg,
+    pub_key: tls.PublicKey,
+    cert_der: [u8],
+    msg: [u8],
+    sig: [u8],
+) -> bool needs { crypto.Crypto } {
+    if pub_key is .Ed25519 { key: kspan } {
+        let kb = mtls_span_bytes(cert_der, kspan)
+        if kb.len() != 32u64 || sig.len() != 64u64 { return false }
+        let pk32: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { pk32[i] = kb[i] }
+        let sig64: [u8; 64] = [0u8; 64]
+        for i in 0u64..64u64 { sig64[i] = sig[i] }
+        return crypto.Crypto.ed25519_verify(pk32, msg, sig64)
+    }
+    try {
+        tls.verify_signature(alg, pub_key, cert_der, msg, sig)?
+        true
+    } catch { tls.BadSignature { .. } => false }
+}
+
+priv fn verify_mtls_proof(ca_pem: [u8], leaf_der: [u8], sig: [u8], nonce_hex: str, now_s: i64) -> bool needs { crypto.Crypto } {
     let ca_res: Result<Vec<Vec<u8>>, tls.ServerConfigError> = try { .Ok(tls.cfg_chain_pem(ca_pem)?) } catch { e => .Err(e) }
     let .Ok(ca_chain) = ca_res else { return false }
     if ca_chain.is_empty() { return false }
@@ -111,10 +133,7 @@ priv fn verify_mtls_proof(ca_pem: [u8], leaf_der: [u8], sig: [u8], nonce_hex: st
         let .Ok(ca) = parsed else { continue }
         if !ca.ca { continue }
         if !mtls_bytes_eq(mtls_span_bytes(leaf_der, leaf.issuer), mtls_span_bytes(ca_der, ca.subject)) { continue }
-        let ok_chain = try {
-            tls.verify_signature(leaf.sig_alg, ca.key, ca_der, mtls_span_bytes(leaf_der, leaf.tbs), mtls_span_bytes(leaf_der, leaf.signature))?
-            true
-        } catch { tls.BadSignature { .. } => false }
+        let ok_chain = verify_cert_or_proof_sig(leaf.sig_alg, ca.key, ca_der, mtls_span_bytes(leaf_der, leaf.tbs), mtls_span_bytes(leaf_der, leaf.signature))
         if ok_chain { break true }
     } else {
         false
@@ -123,10 +142,7 @@ priv fn verify_mtls_proof(ca_pem: [u8], leaf_der: [u8], sig: [u8], nonce_hex: st
 
     let transcript = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
     let proof_alg = mtls_sig_alg_for_pubkey(leaf.key)
-    try {
-        tls.verify_signature(proof_alg, leaf.key, leaf_der, transcript, sig)?
-        true
-    } catch { tls.BadSignature { .. } => false }
+    verify_cert_or_proof_sig(proof_alg, leaf.key, leaf_der, transcript, sig)
 }
 
 priv fn mtls_random_nonce_hex() -> Option<str> needs { std.sys.Random } {
@@ -159,7 +175,7 @@ priv fn extract_cert_dns_names(leaf_der: [u8]) -> Vec<str> {
     names
 }
 
-priv fn load_tls_server(cert_path: str, key_path: str) -> tls.Server needs { std.sys.Fs, tls.Tls } fails { RunError } {
+priv fn load_tls_server(cert_path: str, key_path: str, enable_h2: bool) -> tls.Server needs { std.sys.Fs, tls.Tls } fails { RunError } {
     let cert_pem = try { std.sys.Fs.read(cert_path)? } catch {
         err => fail RunError { detail: "failed to read tls_cert '${cert_path}': ${err.kind}" }
     }
@@ -181,7 +197,7 @@ priv fn load_tls_server(cert_path: str, key_path: str) -> tls.Server needs { std
     let idents = Vec.new_linear<tls.ServerIdentity>()
     idents.push_linear(move ident)
     let suites: Vec<tls.CipherSuite> = []
-    let alpn: Vec<str> = []
+    let alpn: Vec<str> = if enable_h2 { ["h2", "http/1.1"] } else { [] }
     let cfg = tls.ServerConfig { identities: move idents, fallback: .Some(0u64), alpn: move alpn, suites: move suites }
     try { tls.Tls.open_server(move cfg)? } catch { _ => fail RunError { detail: "TLS server init failed" } }
 }
@@ -204,7 +220,8 @@ priv fn tls_process_incoming(
     peer_ca_pem: [u8],
     now_ns: u64,
     now_wall_s: i64,
-) -> (bool, bool) needs { std.sys.Random, tls.Tls } {
+) -> (bool, bool, bool) needs { std.sys.Random, tls.Tls, crypto.Crypto } {
+    let negotiated_h2 = false
     if state is .Handshaking { .. } {
         let taken = std.mem.replace(mut state, SlotTls.Plain)
         match move taken {
@@ -219,16 +236,16 @@ priv fn tls_process_incoming(
                 match step_res {
                     .Ok(.NeedMore) => {
                         slot_tls_replace(mut state, SlotTls.Handshaking { conn: move conn, started_ns }, mut wire_tx, false)
-                        if wire_rx.len() > TLS_WIRE_RX_CAP { return (false, false) }
-                        return (true, false)
+                        if wire_rx.len() > TLS_WIRE_RX_CAP { return (false, false, false) }
+                        return (true, false, false)
                     }
-                    .Ok(.ServerEstablished { .. }) => {
+                    .Ok(.ServerEstablished { peer }) => {
                         if !peer_ca_pem.is_empty() {
-                            let .Some(nonce_hex) = mtls_random_nonce_hex() else { tls.Tls.close(move conn); return (false, false) }
+                            let .Some(nonce_hex) = mtls_random_nonce_hex() else { tls.Tls.close(move conn); return (false, false, false) }
                             let chal = std.bytes.of_str("MTLS1 ${nonce_hex}\n")
                             let chal_tx: Vec<u8> = []
                             let sres: Result<(), tls.Error> = try { tls.Tls.seal_pair(conn, chal, [], mut chal_tx)?; .Ok(()) } catch { e => .Err(e) }
-                            if sres is .Err(_) { tls.Tls.close(move conn); return (false, false) }
+                            if sres is .Err(_) { tls.Tls.close(move conn); return (false, false, false) }
                             if !chal_tx.is_empty() { wire_tx.push_bytes(chal_tx.view_of()) }
                             slot_tls_replace(
                                 mut state,
@@ -237,10 +254,11 @@ priv fn tls_process_incoming(
                                 false,
                             )
                         } else {
+                            if peer.alpn == .Some("h2") { negotiated_h2 = true }
                             slot_tls_replace(mut state, SlotTls.Active { conn: move conn }, mut wire_tx, false)
                         }
                     }
-                    _ => { tls.Tls.close(move conn); return (false, false) }
+                    _ => { tls.Tls.close(move conn); return (false, false, false) }
                 }
             }
             other => slot_tls_replace(mut state, move other, mut wire_tx, false)
@@ -273,7 +291,7 @@ priv fn tls_process_incoming(
                 if consumed > 0u64 { wire_rx.consume(consumed) }
                 if !plain_v.is_empty() { auth_buf.push_bytes(plain_v.view_of()) }
                 if !tx_v.is_empty() { wire_tx.push_bytes(tx_v.view_of()) }
-                if !keep { tls.Tls.close(move conn); return (false, false) }
+                if !keep { tls.Tls.close(move conn); return (false, false, false) }
                 let av = auth_buf.view_of()
                 let nl_opt: Option<u64> = for i in 0u64..av.len() {
                     if av[i] == 10u8 { break .Some(i) }
@@ -281,36 +299,36 @@ priv fn tls_process_incoming(
                 match nl_opt {
                     .None => {
                         slot_tls_replace(mut state, SlotTls.AwaitingMtls { conn: move conn, nonce_hex, auth_buf: move auth_buf, started_ns }, mut wire_tx, false)
-                        return (true, false)
+                        return (true, false, false)
                     }
                     .Some(nl) => {
                         let line = std.text.from_utf8_lossy(av[0u64..nl]).trim()
                         let parts = line.split(" ")
                         if parts.len() != 3u64 || parts[0] != "AUTH1" {
                             tls.Tls.close(move conn)
-                            return (false, false)
+                            return (false, false, false)
                         }
-                        let clen = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => { tls.Tls.close(move conn); return (false, false) }, std.Overflow { .. } => { tls.Tls.close(move conn); return (false, false) } }
-                        let slen = try { std.num.parse_u64(parts[2])? } catch { std.Malformed { .. } => { tls.Tls.close(move conn); return (false, false) }, std.Overflow { .. } => { tls.Tls.close(move conn); return (false, false) } }
+                        let clen = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => { tls.Tls.close(move conn); return (false, false, false) }, std.Overflow { .. } => { tls.Tls.close(move conn); return (false, false, false) } }
+                        let slen = try { std.num.parse_u64(parts[2])? } catch { std.Malformed { .. } => { tls.Tls.close(move conn); return (false, false, false) }, std.Overflow { .. } => { tls.Tls.close(move conn); return (false, false, false) } }
                         if clen == 0u64 || clen > 16_384u64 || slen == 0u64 || slen > 2_048u64 {
                             tls.Tls.close(move conn)
-                            return (false, false)
+                            return (false, false, false)
                         }
                         let total_need = nl + 1u64 + clen + slen
                         if av.len() < total_need {
                             slot_tls_replace(mut state, SlotTls.AwaitingMtls { conn: move conn, nonce_hex, auth_buf: move auth_buf, started_ns }, mut wire_tx, false)
-                            return (true, false)
+                            return (true, false, false)
                         }
-                        if peer_ca_pem.is_empty() { tls.Tls.close(move conn); return (false, false) }
+                        if peer_ca_pem.is_empty() { tls.Tls.close(move conn); return (false, false, false) }
                         let leaf_der = av[(nl + 1u64)..(nl + 1u64 + clen)]
                         let sig = av[(nl + 1u64 + clen)..total_need]
                         if !verify_mtls_proof(peer_ca_pem, leaf_der, sig, nonce_hex, now_wall_s) {
                             tls.Tls.close(move conn)
-                            return (false, false)
+                            return (false, false, false)
                         }
                         let ok_tx: Vec<u8> = []
                         let ok_res: Result<(), tls.Error> = try { tls.Tls.seal_pair(conn, std.bytes.of_str("OK\n"), [], mut ok_tx)?; .Ok(()) } catch { e => .Err(e) }
-                        if ok_res is .Err(_) { tls.Tls.close(move conn); return (false, false) }
+                        if ok_res is .Err(_) { tls.Tls.close(move conn); return (false, false, false) }
                         if !ok_tx.is_empty() { wire_tx.push_bytes(ok_tx.view_of()) }
                         if av.len() > total_need {
                             plain_rx.push_bytes(av[total_need..av.len()])
@@ -350,14 +368,14 @@ priv fn tls_process_incoming(
                 if consumed > 0u64 { wire_rx.consume(consumed) }
                 if !plain_v.is_empty() { plain_rx.push_bytes(plain_v.view_of()) }
                 if !tx_v.is_empty() { wire_tx.push_bytes(tx_v.view_of()) }
-                if !keep { tls.Tls.close(move conn); return (false, false) }
+                if !keep { tls.Tls.close(move conn); return (false, false, negotiated_h2) }
                 slot_tls_replace(mut state, SlotTls.Active { conn: move conn }, mut wire_tx, false)
-                return (true, peer_eof)
+                return (true, peer_eof, negotiated_h2)
             }
             other => slot_tls_replace(mut state, move other, mut wire_tx, false)
         }
     }
-    (true, false)
+    (true, false, negotiated_h2)
 }
 
 priv fn tls_seal_bytes(mut state: SlotTls, plain: [u8], mut wire_tx: std.bytes.Bytes) -> bool needs { tls.Tls } {

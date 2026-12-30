@@ -52,6 +52,8 @@ pub fn main() -> u8 needs {
     provide {
         tls.awslc.Sys,
         tls.awslc.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         std.os.Libc,
@@ -63,7 +65,7 @@ pub fn main() -> u8 needs {
 
 priv fn run_main(args: Vec<str>) -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
-    tls.Tls, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+    tls.Tls, crypto.Crypto, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage()

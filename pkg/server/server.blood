@@ -66,13 +66,20 @@ priv fn map_engine_err(e: rowstore.Error) -> HttpResponse {
     }
 }
 
-priv fn close_conn(mut conns: Vec<HttpConn>, mut slot_tls: Vec<SlotTls>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+priv fn close_conn(
+    mut conns: Vec<HttpConn>,
+    mut slot_tls: Vec<SlotTls>,
+    mut conn_h2: Vec<Option<http.H2Conn>>,
+    mut poll: std.sys.Poller,
+    idx: u64,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if !conns[idx].alive { return }
     let rfd = conns[idx].raw_fd
     conns[idx].alive = false
     conns[idx].raw_fd = -1i32
     conns[idx].rx.clear()
     conns[idx].wire_rx.clear()
+    conn_h2[idx] = .None
     slot_tls_replace(mut slot_tls[idx], SlotTls.Plain, mut conns[idx].wire_tx, false)
     conns[idx].wire_tx.clear()
     if rfd >= 0i32 {
@@ -116,16 +123,26 @@ priv fn flush_wire_tx(raw_fd: i32, mut wire_tx: std.bytes.Bytes) -> bool needs {
     ok
 }
 
+priv fn send_raw_conn(
+    raw_fd: i32,
+    mut st: SlotTls,
+    mut wire_tx: std.bytes.Bytes,
+    head: [u8],
+    body: [u8],
+) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    if slot_tls_is_plain(st) {
+        return send_vectored(raw_fd, head, body)
+    }
+    if !tls_seal_bytes(mut st, head, mut wire_tx) { return false }
+    if !body.is_empty() && !tls_seal_bytes(mut st, body, mut wire_tx) { return false }
+    flush_wire_tx(raw_fd, mut wire_tx)
+}
+
 priv fn send_response(raw_fd: i32, mut st: SlotTls, mut wire_tx: std.bytes.Bytes, resp: HttpResponse, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
     let head = "HTTP/1.1 ${resp.status}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: ${conn_hdr}\r\nX-Content-Type-Options: nosniff\r\nServer: bloodrow/${rowproto.BLOODROW_VERSION}\r\n${resp.extra_headers}\r\n"
     let hb = std.bytes.of_str(head)
-    if slot_tls_is_plain(st) {
-        return send_vectored(raw_fd, hb, resp.body)
-    }
-    if !tls_seal_bytes(mut st, hb, mut wire_tx) { return false }
-    if !resp.body.is_empty() && !tls_seal_bytes(mut st, resp.body, mut wire_tx) { return false }
-    flush_wire_tx(raw_fd, mut wire_tx)
+    send_raw_conn(raw_fd, mut st, mut wire_tx, hb, resp.body)
 }
 
 priv struct AuthGrant {
@@ -210,7 +227,7 @@ priv fn try_forward_write(
     db: str,
     http_req: ParsedHttpReq,
     body: [u8],
-) -> Option<HttpResponse> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+) -> Option<HttpResponse> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let ranked = store.ranked_nodes_for(db)
     if ranked.len() <= 1u64 || store.config.advertise_addr.is_empty() { return .None }
     if ranked[0] == store.config.advertise_addr { return .None }
@@ -276,7 +293,7 @@ priv fn handle_request(
     config: rowconfig.Config,
     http_req: ParsedHttpReq,
     body: [u8],
-) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let method = http_req.method
     let path = http_req.path
     let auth_hdr = http_req.auth_hdr
@@ -287,7 +304,7 @@ priv fn handle_request(
         let tls_flag = if !config.tls_cert.is_empty() { "true" } else { "false" }
         let ro_flag = if config.readonly_replica { "true" } else { "false" }
         let d1_flag = if config.d1_compat { "true" } else { "false" }
-        let j = "{\"ok\":true,\"version\":\"${rowproto.BLOODROW_VERSION}\",\"node\":\"${rowproto.json_escape(config.node_name)}\",\"tls\":${tls_flag},\"d1_compat\":${d1_flag},\"readonly_replica\":${ro_flag},\"databases\":${st.databases},\"queries_total\":${st.queries_total},\"writes_total\":${st.writes_total},\"snapshots_total\":${st.snapshots_total},\"replications_total\":${st.replications_total},\"wal_frames_replicated\":${st.wal_frames_replicated},\"compacted_ops_total\":${st.compacted_ops_total},\"b4_uploads_total\":${st.b4_uploads_total},\"max_db_bytes\":${config.max_db_bytes},\"query_timeout_ms\":${config.query_timeout_ms},\"cluster_nodes\":${st.cluster_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes},\"pool_hits\":${st.pool_hits},\"pool_misses\":${st.pool_misses},\"stmt_cache_hits\":${st.stmt_cache_hits},\"stmt_cache_misses\":${st.stmt_cache_misses}}\n"
+        let j = "{\"ok\":true,\"version\":\"${rowproto.BLOODROW_VERSION}\",\"node\":\"${rowproto.json_escape(config.node_name)}\",\"tls\":${tls_flag},\"http2\":true,\"crypto_backend\":\"blood-crypto-awslc\",\"d1_compat\":${d1_flag},\"readonly_replica\":${ro_flag},\"databases\":${st.databases},\"queries_total\":${st.queries_total},\"writes_total\":${st.writes_total},\"snapshots_total\":${st.snapshots_total},\"replications_total\":${st.replications_total},\"wal_frames_replicated\":${st.wal_frames_replicated},\"compacted_ops_total\":${st.compacted_ops_total},\"b4_uploads_total\":${st.b4_uploads_total},\"max_db_bytes\":${config.max_db_bytes},\"query_timeout_ms\":${config.query_timeout_ms},\"cluster_nodes\":${st.cluster_nodes},\"bloodpact_nodes\":${st.bloodpact_nodes},\"pool_hits\":${st.pool_hits},\"pool_misses\":${st.pool_misses},\"stmt_cache_hits\":${st.stmt_cache_hits},\"stmt_cache_misses\":${st.stmt_cache_misses}}\n"
         return json_resp("200 OK", j)
     }
 
@@ -468,9 +485,9 @@ priv fn status_line_for(code: u16) -> str {
     else { "${code} Status" }
 }
 
-/// Runs the `bloodrow` HTTP/1.1 Keep-Alive (or native TLS 1.3 / Peer mTLS 1.3 HTTPS) rowserver.
+/// Runs the `bloodrow` HTTP/1.1 + HTTP/2 (`h2` ALPN & `h2c`) / native AWS-LC TLS 1.3 & Peer mTLS rowserver.
 pub fn run(config: rowconfig.Config) -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls, crypto.Crypto
 } fails { RunError } {
     let adv = if !config.advertise_addr.is_empty() { config.advertise_addr.clone() } else { "${config.bind_host}:${config.bind_port}" }
     let eng_cfg = rowstore.Config {
@@ -500,7 +517,7 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
         []
     }
     let tls_srv_opt: Option<tls.Server> = if tls_enabled {
-        .Some(load_tls_server(config.tls_cert, config.tls_key)?)
+        .Some(load_tls_server(config.tls_cert, config.tls_key, peer_ca_pem.is_empty())?)
     } else {
         .None
     }
@@ -528,12 +545,14 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
 
     let conns: Vec<HttpConn> = Vec.with_capacity(MAX_CONNS)
     let slot_tls = Vec.new_linear<SlotTls>()
+    let conn_h2: Vec<Option<http.H2Conn>> = Vec.with_capacity(MAX_CONNS)
     for _ in 0u64..MAX_CONNS {
         conns.push(HttpConn.empty())
         slot_tls.push_linear(SlotTls.Plain)
+        conn_h2.push(.None)
     }
     defer {
-        for i in 0u64..MAX_CONNS { if conns[i].alive { close_conn(mut conns, mut slot_tls, mut poll, i) } }
+        for i in 0u64..MAX_CONNS { if conns[i].alive { close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, i) } }
         Vec.drain_with(move slot_tls) { move st => let s = std.bytes.Bytes.new(); slot_tls_close(move st, mut s, false) }
     }
 
@@ -553,12 +572,12 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
         for ci in 0u64..MAX_CONNS {
             if conns[ci].alive {
                 if tls_enabled && slot_tls_handshake_expired(slot_tls[ci], now_ns) {
-                    close_conn(mut conns, mut slot_tls, mut poll, ci)
+                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, ci)
                     continue
                 }
                 let lim = if conns[ci].rx.len() > 0u64 { HEADER_TIMEOUT_MS } else { IDLE_TIMEOUT_MS }
                 if now_ms >= conns[ci].last_active_ms + lim {
-                    close_conn(mut conns, mut slot_tls, mut poll, ci)
+                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, ci)
                 }
             }
         }
@@ -594,6 +613,7 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
                             conns[si].wire_rx.clear()
                             conns[si].wire_tx.clear()
                             conns[si].last_active_ms = now_ms
+                            conn_h2[si] = .None
                             let _ = try { std.sys.Poll.register(mut poll, rfd, std.sys.Token { raw: TOKEN_CONN_BASE + si }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
                             break true
                         }
@@ -629,13 +649,88 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
 
                     if !slot_tls_is_plain(slot_tls[si]) {
                         let now_wall_s = std.sys.Clock.wall().ns / 1_000_000_000i64
-                        let (keep_tls, peer_eof) = tls_process_incoming(mut slot_tls[si], mut conns[si].wire_rx, mut conns[si].rx, MAX_REQ_BODY + MAX_HEADER_BYTES, mut conns[si].wire_tx, peer_ca_pem, now_ns, now_wall_s)
+                        let (keep_tls, peer_eof, negotiated_h2) = tls_process_incoming(mut slot_tls[si], mut conns[si].wire_rx, mut conns[si].rx, MAX_REQ_BODY + MAX_HEADER_BYTES, mut conns[si].wire_tx, peer_ca_pem, now_ns, now_wall_s)
                         if conns[si].wire_tx.len() > 0u64 && !flush_wire_tx(conns[si].raw_fd, mut conns[si].wire_tx) {
-                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             continue
                         }
-                        if !keep_tls { close_conn(mut conns, mut slot_tls, mut poll, si); continue }
+                        if !keep_tls { close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si); continue }
+                        if negotiated_h2 && conn_h2[si].is_none() {
+                            match h2_open_row_conn(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx) {
+                                .Some(c) => { conn_h2[si] = .Some(move c) }
+                                .None => { close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si); continue }
+                            }
+                        }
                         if peer_eof { closed = true }
+                    }
+
+                    // Detect cleartext HTTP/2 (`h2c` prior knowledge) on plain sockets.
+                    if conn_h2[si].is_none() && slot_tls_is_plain(slot_tls[si]) && !conns[si].rx.is_empty() {
+                        if h2_has_full_preface(conns[si].rx.view_of()) {
+                            match h2_open_row_conn(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx) {
+                                .Some(c) => { conn_h2[si] = .Some(move c) }
+                                .None => { close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si); continue }
+                            }
+                        } else if h2_is_preface_prefix(conns[si].rx.view_of()) {
+                            if closed { close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si) }
+                            continue
+                        }
+                    }
+
+                    // Serve multiplexed HTTP/2 streams (`h2` over TLS 1.3 or cleartext `h2c`).
+                    if conn_h2[si].is_some() {
+                        while conns[si].alive && !conns[si].rx.is_empty() {
+                            let rx_copy = std.bytes.Bytes.with_capacity(conns[si].rx.len())
+                            rx_copy.push_bytes(conns[si].rx.view_of())
+                            let src = rx_copy.view_of()
+                            let at = 0u64
+                            let h2_out = std.bytes.Bytes.with_capacity(256u64)
+                            let taken_h2 = std.mem.replace(mut conn_h2[si], .None)
+                            let .Some(hc) = move taken_h2 else { break }
+                            let ev_res: Result<Option<http.H2Event>, http.H2Error> = try {
+                                .Ok(hc.receive(src, mut at, mut h2_out)?)
+                            } catch { e => .Err(e) }
+                            conn_h2[si] = .Some(move hc)
+                            if at > 0u64 {
+                                conns[si].rx.consume(at)
+                                conns[si].last_active_ms = now_ms
+                            }
+                            if !h2_out.is_empty() {
+                                let empty: [u8; 0] = []
+                                if !send_raw_conn(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, h2_out.view_of(), empty) {
+                                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                                    break
+                                }
+                            }
+                            match move ev_res {
+                                .Ok(.Some(.Message { stream, message })) => {
+                                    let (preq, req_body) = h2_msg_to_parsed_req(move message)
+                                    let (sp_opt, out_tp) = otel_start_http_span(mut otel_rt, preq.method, preq.path, preq.traceparent_hdr)
+                                    if !out_tp.is_empty() { preq.traceparent_hdr = out_tp.clone() }
+                                    let resp = handle_request(mut store, config, preq, req_body)
+                                    if !out_tp.is_empty() {
+                                        resp.extra_headers = "${resp.extra_headers}traceparent: ${out_tp}\r\n"
+                                    }
+                                    otel_finish_http_span(mut otel_rt, move sp_opt, resp.status, now_ms)
+                                    if !send_h2_row_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, mut conn_h2[si], stream, move resp) {
+                                        close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                                        break
+                                    }
+                                }
+                                .Ok(.Some(.GoAway { .. })) => {
+                                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                                    break
+                                }
+                                .Ok(.Some(_)) => {}
+                                .Ok(.None) => break
+                                .Err(_) => {
+                                    close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
+                                    break
+                                }
+                            }
+                        }
+                        if closed && conns[si].alive { close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si) }
+                        continue
                     }
 
                     while conns[si].alive {
@@ -643,13 +738,13 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
                         let .Some(hend) = find_crlf2(view) else {
                             if view.len() > MAX_HEADER_BYTES {
                                 let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, err_resp("431 Request Header Fields Too Large", "headers_too_large", "HTTP headers exceed 16 KiB."), false)
-                                close_conn(mut conns, mut slot_tls, mut poll, si)
+                                close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             }
                             break
                         }
                         if hend > MAX_HEADER_BYTES {
                             let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, err_resp("431 Request Header Fields Too Large", "headers_too_large", "HTTP headers exceed 16 KiB."), false)
-                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             break
                         }
                         let hstr = std.text.from_utf8_lossy(view[0u64..hend])
@@ -659,7 +754,7 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
                         }
                         if clen > MAX_REQ_BODY {
                             let _ = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, err_resp("413 Payload Too Large", "body_too_large", "Request body exceeds 16 MiB."), false)
-                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             break
                         }
                         if view.len() < hend + clen { break }
@@ -670,7 +765,7 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
 
                         let lines = hstr.split("\r\n")
                         let parts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
-                        if parts.len() < 2u64 { close_conn(mut conns, mut slot_tls, mut poll, si); break }
+                        if parts.len() < 2u64 { close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si); break }
                         let method = parts[0]
                         let target = parts[1].split("?")[0]
                         let keep_alive = ascii_lower(header_val(hstr, "connection")) != "close"
@@ -695,12 +790,12 @@ pub fn run(config: rowconfig.Config) -> u8 needs {
                         otel_finish_http_span(mut otel_rt, move sp_opt, resp.status, now_ms)
                         let sent_ok = send_response(conns[si].raw_fd, mut slot_tls[si], mut conns[si].wire_tx, resp, keep_alive)
                         if !sent_ok || !keep_alive {
-                            close_conn(mut conns, mut slot_tls, mut poll, si)
+                            close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si)
                             break
                         }
                     }
 
-                    if closed && conns[si].alive { close_conn(mut conns, mut slot_tls, mut poll, si) }
+                    if closed && conns[si].alive { close_conn(mut conns, mut slot_tls, mut conn_h2, mut poll, si) }
                 }
             }
         }

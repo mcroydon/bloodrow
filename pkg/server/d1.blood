@@ -54,7 +54,7 @@ priv fn handle_d1_compat(
     route: rowproto.D1Route,
     http_req: ParsedHttpReq,
     body: [u8],
-) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+) -> HttpResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let method = http_req.method
     let token_ro = grant.readonly
     let is_primary = !config.readonly_replica

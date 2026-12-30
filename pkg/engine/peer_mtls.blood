@@ -23,6 +23,45 @@ priv fn mtls_zeroize(mut buf: Vec<u8>) {
     buf.clear()
 }
 
+/// Extracts an RFC 8410 Ed25519 32-byte seed from a PKCS#8 PEM private key into a linear
+/// `crypto.ed25519.SecretKey` so peer challenge proofs sign via AWS-LC (`crypto.Crypto`).
+priv fn parse_ed25519_sk_from_pem(key_pem: [u8]) -> Option<crypto.ed25519.SecretKey> {
+    let text = std.text.from_utf8_lossy(key_pem)
+    let lines = text.split("\n")
+    let b64 = std.bytes.Bytes.with_capacity(128u64)
+    let in_blk = false
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln == "-----BEGIN PRIVATE KEY-----" { in_blk = true; continue }
+        if ln == "-----END PRIVATE KEY-----" { break }
+        if in_blk && !ln.is_empty() { b64.push_str(ln) }
+    }
+    if b64.is_empty() { return .None }
+    let der = std.buf.new<u8>()
+    let ok_dec = try {
+        let _ = std.enc.base64_decode(b64.view_of(), std.enc.Base64.Standard, mut der)?
+        true
+    } catch { std.Malformed { .. } => false }
+    b64.zeroize()
+    let der_v: Vec<u8> = Vec { items: der }
+    defer { mtls_zeroize(mut der_v) }
+    if !ok_dec || der_v.len() != 48u64 { return .None }
+    let prefix: [u8; 16] = [0x30u8, 0x2eu8, 0x02u8, 0x01u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8, 0x04u8, 0x22u8, 0x04u8, 0x20u8]
+    for pi in 0u64..16u64 {
+        if der_v[pi] != prefix[pi] { return .None }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for si in 0u64..32u64 { seed[si] = der_v[16u64 + si] }
+    let sk_res: Result<crypto.ed25519.SecretKey, crypto.Error> = try {
+        .Ok(crypto.ed25519.SecretKey.from_bytes(seed)?)
+    } catch { e => .Err(e) }
+    std.mem.volatile_zero(mut seed)
+    match move sk_res {
+        .Ok(sk) => .Some(move sk)
+        .Err(_) => .None
+    }
+}
+
 priv fn mtls_vec_from_slice(src: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(src.len())
     for i in 0u64..src.len() { out.push(src[i]) }
@@ -106,7 +145,7 @@ pub fn peer_mtls_exchange(
     path: str,
     headers: str,
     body: [u8],
-) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let .Some((host, port)) = parse_hp_addr(addr) else { return .None }
     let ca_pem = try { std.sys.Fs.read(pt.ca_path)? } catch { std.sys.IoError { .. } => return .None }
     let cert_pem = try { std.sys.Fs.read(pt.cert_path)? } catch { std.sys.IoError { .. } => return .None }
@@ -115,6 +154,10 @@ pub fn peer_mtls_exchange(
     let roots_res: Result<tls.TrustStore, tls.Error> = try { .Ok(tls.TrustStore.from_pem(ca_pem)?) } catch { e => .Err(e) }
     let .Ok(roots) = move roots_res else { mtls_zeroize(mut key_pem); return .None }
 
+    let ed25519_sk_opt = parse_ed25519_sk_from_pem(key_pem)
+    defer {
+        if move ed25519_sk_opt is .Some(sk) { sk.wipe() }
+    }
     let empty_names: Vec<str> = []
     let cid_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try {
         .Ok(tls.ServerIdentity.from_pem(cert_pem, key_pem, move empty_names)?)
@@ -180,8 +223,16 @@ pub fn peer_mtls_exchange(
     let cb = std.bytes.of_str(chal)
     let nonce_hex = std.text.from_utf8_lossy(cb[6u64..cb.len()]).trim()
     let transcript = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
-    let sig_res: Result<Vec<u8>, tls.BadSignature> = try { .Ok(cid.key.sign(transcript)?) } catch { e => .Err(e) }
-    let .Ok(sig) = sig_res else { tls.Tls.close(move conn); return .None }
+    let sig: Vec<u8> = if ed25519_sk_opt is .Some(ed_sk) {
+        let sres: Result<crypto.ed25519.Signature, crypto.Error> = try { .Ok(ed_sk.sign(transcript)?) } catch { e => .Err(e) }
+        let .Ok(esig) = sres else { tls.Tls.close(move conn); return .None }
+        let s64 = esig.to_bytes()
+        mtls_vec_from_slice(s64[0u64..64u64])
+    } else {
+        let sig_res: Result<Vec<u8>, tls.BadSignature> = try { .Ok(cid.key.sign(transcript)?) } catch { e => .Err(e) }
+        let .Ok(s) = sig_res else { tls.Tls.close(move conn); return .None }
+        s
+    }
     let leaf_der = cid.chain[0].view_of()
 
     let auth_buf = std.bytes.Bytes.with_capacity(32u64 + leaf_der.len() + sig.len())

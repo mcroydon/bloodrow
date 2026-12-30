@@ -698,7 +698,7 @@ pub fn RowStore.export_db_bytes(mut this: RowStore, name: str) -> Vec<u8> needs 
 }
 
 /// Ensures local DB exists in distributed mode and catches up to authoritative `bloodpact` sequence.
-priv fn RowStore.sync_from_bloodpact(mut this: RowStore, db_name: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+priv fn RowStore.sync_from_bloodpact(mut this: RowStore, db_name: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, crypto.Crypto } fails { Error } {
     if this.config.bloodpact_addrs.is_empty() { return }
     let .Some(di) = this.find_db(db_name) else { return }
     match bp_get_seq(this.config.bloodpact_addrs, this.config.bloodpact_token, db_name) {
@@ -717,7 +717,7 @@ pub fn RowStore.query(
     mut this: RowStore,
     db_name: str,
     req: rowproto.QueryRequest,
-) -> rowproto.QueryResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+) -> rowproto.QueryResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, crypto.Crypto } fails { Error } {
     if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
     let kind = rowproto.classify_sql(req.sql)
     if kind == .Blocked { fail Error.BlockedSql }
@@ -965,7 +965,7 @@ pub fn RowStore.batch(
     mut this: RowStore,
     db_name: str,
     stmts: Vec<rowproto.QueryRequest>,
-) -> Vec<rowproto.QueryResult> needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+) -> Vec<rowproto.QueryResult> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, crypto.Crypto } fails { Error } {
     if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
     if stmts.len() > rowproto.MAX_BATCH_STMTS { fail Error.BlockedSql }
 
@@ -1188,7 +1188,7 @@ pub fn RowStore.apply_migration(
     db_name: str,
     migration_name: str,
     sql: str,
-) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, crypto.Crypto } fails { Error } {
     if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
     if rowproto.classify_sql(sql) == .Blocked { fail Error.BlockedSql }
     if this.config.readonly_replica { fail Error.ReadOnlyReplica }
@@ -1214,7 +1214,7 @@ pub fn RowStore.create_snapshot(
     mut this: RowStore,
     db_name: str,
     custom_id: str,
-) -> SnapshotInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+) -> SnapshotInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Net, crypto.Crypto } fails { Error } {
     if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
     let .Some(di) = this.find_db(db_name) else { fail Error.DbNotFound }
     let seq = this.dbs[di].seq
@@ -1277,7 +1277,7 @@ pub fn RowStore.restore_snapshot(
     mut this: RowStore,
     db_name: str,
     snap_id: str,
-) -> DbInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+) -> DbInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Net, crypto.Crypto } fails { Error } {
     if this.config.readonly_replica { fail Error.ReadOnlyReplica }
     if !rowproto.is_valid_db_name(db_name) { fail Error.InvalidDbName }
     if !rowproto.is_valid_snapshot_id(snap_id) { fail Error.InvalidSnapshotId }
@@ -1322,7 +1322,7 @@ pub fn RowStore.catchup_db_to(
     mut this: RowStore,
     db_name: str,
     target_seq: u64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, crypto.Crypto } fails { Error } {
     let .Some(di) = this.find_db(db_name) else { fail Error.DbNotFound }
     if this.dbs[di].seq >= target_seq { return }
     if this.config.bloodpact_addrs.is_empty() { fail Error.BookmarkNotReached }
@@ -1416,7 +1416,7 @@ priv fn RowStore.b4_target(this: RowStore) -> B4Target {
     }
 }
 
-priv fn RowStore.maybe_auto_snapshot(mut this: RowStore, db_name: str, seq: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+priv fn RowStore.maybe_auto_snapshot(mut this: RowStore, db_name: str, seq: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, crypto.Crypto } {
     if this.config.snapshot_interval_ops > 0u64 && seq > 0u64 && (seq % this.config.snapshot_interval_ops) == 0u64 {
         let _ = try { let _ = this.create_snapshot(db_name, "")?; true } catch {
             Error.IoError | Error.DbNotFound | Error.InvalidDbName | Error.InvalidSnapshotId | Error.DbAlreadyExists | Error.BlockedSql | Error.ReadOnlyReplica | Error.SqlError | Error.BookmarkNotReached | Error.ReplicationConflict | Error.SnapshotNotFound | Error.QuotaExceeded | Error.QueryTimeout => false

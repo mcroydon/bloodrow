@@ -3,11 +3,12 @@
 /// CAS-fenced write replication and `b4` `4+2` RS point-in-time snapshots.
 Package {
     name: "rowstore"
-    version: "0.3.0"
+    version: "0.3.7"
     src: "."
     deps: [
         Dep { name: "rowproto", caps: [] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "crypto", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     caps: [.Clock, .Fs, .Net, .Random, .Stdio]
