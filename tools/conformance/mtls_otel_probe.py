@@ -12,6 +12,8 @@ Verifies:
      - Rogue client presenting an untrusted-CA certificate is rejected at AUTH1.
 """
 
+import base64
+import hashlib
 import http.client
 import http.server
 import json
@@ -43,10 +45,82 @@ def wait_port(port, timeout=6.0):
     return False
 
 
+def find_openssl():
+    for cand in (
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return "openssl"
+
+
+OPENSSL_BIN = find_openssl()
+
+
 def run_ssl(args):
-    p = subprocess.run(["openssl"] + args, capture_output=True, text=True)
+    p = subprocess.run([OPENSSL_BIN] + args, capture_output=True, text=True)
     if p.returncode != 0:
-        raise RuntimeError(f"openssl {' '.join(args)} failed: {p.stderr}")
+        raise RuntimeError(f"{OPENSSL_BIN} {' '.join(args)} failed: {p.stderr}")
+
+
+def ed25519_sign_pem(key_pem_path, msg: bytes) -> bytes:
+    """Sign msg with an RFC 8410 Ed25519 PKCS#8 PEM key (pure Python RFC 8032, portable across LibreSSL/OpenSSL)."""
+    with open(key_pem_path, "r") as f:
+        lines = [ln.strip() for ln in f if ln.strip() and not ln.startswith("-----")]
+    der = base64.b64decode("".join(lines))
+    seed = der[-32:]
+    p = 2**255 - 19
+    l = 2**252 + 27742317777372353535851937790883648493
+    d = -121665 * pow(121666, p - 2, p) % p
+
+    def pt_add(P, Q):
+        x1, y1, z1, t1 = P
+        x2, y2, z2, t2 = Q
+        A = ((y1 - x1) * (y2 - x2)) % p
+        B = ((y1 + x1) * (y2 + x2)) % p
+        C = (2 * d * t1 * t2) % p
+        D = (2 * z1 * z2) % p
+        E, F, G, H = (B - A) % p, (D - C) % p, (D + C) % p, (B + A) % p
+        return ((E * F) % p, (G * H) % p, (F * G) % p, (E * H) % p)
+
+    def pt_mul(s, P):
+        R = (0, 1, 1, 0)
+        while s > 0:
+            if s & 1:
+                R = pt_add(R, P)
+            P = pt_add(P, P)
+            s >>= 1
+        return R
+
+    def pt_enc(P):
+        x, y, z, _ = P
+        zi = pow(z, p - 2, p)
+        x, y = (x * zi) % p, (y * zi) % p
+        b = bytearray(y.to_bytes(32, "little"))
+        b[31] |= (x & 1) << 7
+        return bytes(b)
+
+    Gy = (4 * pow(5, p - 2, p)) % p
+    Gx2 = ((Gy * Gy - 1) * pow(d * Gy * Gy + 1, p - 2, p)) % p
+    Gx = pow(Gx2, (p + 3) // 8, p)
+    if (Gx * Gx - Gx2) % p != 0:
+        Gx = (Gx * pow(2, (p - 1) // 4, p)) % p
+    if Gx & 1:
+        Gx = p - Gx
+    B_pt = (Gx, Gy, 1, (Gx * Gy) % p)
+
+    h = hashlib.sha512(seed).digest()
+    a = bytearray(h[:32])
+    a[0] &= 248
+    a[31] = (a[31] & 127) | 64
+    a_int = int.from_bytes(a, "little")
+    A_enc = pt_enc(pt_mul(a_int, B_pt))
+    r = int.from_bytes(hashlib.sha512(h[32:] + msg).digest(), "little") % l
+    R_enc = pt_enc(pt_mul(r, B_pt))
+    k = int.from_bytes(hashlib.sha512(R_enc + A_enc + msg).digest(), "little") % l
+    S = (r + k * a_int) % l
+    return R_enc + S.to_bytes(32, "little")
 
 
 def make_ca_and_certs(d, prefix="ca"):
@@ -127,19 +201,7 @@ def mtls_http_json(port, ca_crt, client_crt, client_key, method, path, payload=N
             return 0, {}, {}
         nonce_hex = line[6:].decode("ascii").strip()
         transcript = f"blood-mtls-v1:{nonce_hex}".encode("ascii")
-        # Sign transcript with openssl dgst -sha256 -sign
-        with tempfile.NamedTemporaryFile(delete=False) as tf:
-            tf.write(transcript)
-            tf_path = tf.name
-        try:
-            sig_proc = subprocess.run(
-                ["openssl", "pkeyutl", "-sign", "-inkey", client_key, "-rawin", "-in", tf_path],
-                capture_output=True,
-                check=True,
-            )
-            sig = sig_proc.stdout
-        finally:
-            os.unlink(tf_path)
+        sig = ed25519_sign_pem(client_key, transcript)
         hdr = f"AUTH1 {len(leaf_der)} {len(sig)}\n".encode("ascii")
         tls_sock.sendall(hdr + leaf_der + sig)
 
