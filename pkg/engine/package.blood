@@ -7,7 +7,7 @@ Package {
     src: "."
     deps: [
         Dep { name: "rowproto", caps: [] }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     caps: [.Clock, .Fs, .Net, .Random, .Stdio]
