@@ -392,6 +392,8 @@ priv fn pool_slot_replace(mut slot: PoolSlot, move next: PoolSlot) needs { std.s
 pub linear struct RowStore {
     pub config: Config
     priv sip_key: std.crypto.SipKey
+    priv rng_seed: [u8; 32]
+    priv rng_counter: u64
     priv dbs: Vec<DbEntry>
     priv pool_names: Vec<str>
     priv pool_slots: Vec<PoolSlot>
@@ -423,6 +425,26 @@ priv fn make_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
     }
 }
 
+priv fn make_rng_seed() -> [u8; 32] needs { std.sys.Random } {
+    let seed: [u8; 32] = [0u8; 32]
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch { std.os.Errno { .. } => [] }
+    if raw.len() == 32u64 {
+        let _ = std.slice.copy_bytes(mut seed, raw.view_of())
+    } else {
+        for i in 0u64..32u64 { seed[i] = (i + 17u64).to_u8() }
+    }
+    seed
+}
+
+priv fn derive_conn_seed(base: [u8; 32], counter: u64) -> [u8; 32] {
+    let buf: [u8; 40] = [0u8; 40]
+    let _ = std.slice.copy_bytes(mut buf[0u64..32u64], base)
+    for i in 0u64..8u64 {
+        buf[32u64 + i] = ((counter >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    std.crypto.sha256(buf)
+}
+
 /// Opens (or initializes) a `RowStore` rooted at `config.data_dir`, restoring catalog metadata.
 pub fn RowStore.open(config: Config) -> RowStore needs { std.sys.Fs, std.sys.Random } {
     let names: Vec<str> = Vec.with_capacity(MAX_POOL_SLOTS)
@@ -434,6 +456,8 @@ pub fn RowStore.open(config: Config) -> RowStore needs { std.sys.Fs, std.sys.Ran
     let st = RowStore {
         config: config.clone(),
         sip_key: make_sip_key(),
+        rng_seed: make_rng_seed(),
+        rng_counter: 0u64,
         dbs: [],
         pool_names: names,
         pool_slots: move slots,
@@ -549,6 +573,9 @@ priv fn RowStore.take_handle(mut this: RowStore, db_name: str) -> PooledHandle n
     let db = try { bsqlite.Database.open_rw_trusted_with_key(path, this.sip_key)? } catch {
         _ => fail Error.IoError
     }
+    this.rng_counter = this.rng_counter + 1u64
+    let conn_seed = derive_conn_seed(this.rng_seed, this.rng_counter)
+    let _p0: Option<bsqlite.Error> = try { db.set_random_seed(conn_seed)?; .None } catch { e => .Some(e) }
     let _p1: Option<bsqlite.Error> = try { let _ = db.exec("PRAGMA journal_mode = WAL")?; .None } catch { e => .Some(e) }
     let _p2: Option<bsqlite.Error> = try { let _ = db.exec("PRAGMA synchronous = NORMAL")?; .None } catch { e => .Some(e) }
     if this.config.max_db_bytes > 0u64 {
