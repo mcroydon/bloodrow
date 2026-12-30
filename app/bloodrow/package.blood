@@ -2,7 +2,7 @@
 /// and live cluster TUI dashboard (`bloodrow --top`).
 Package {
     name: "bloodrow"
-    version: "0.3.5"
+    version: "0.3.6"
     src: "."
     entry: "bloodrow.main"
     ffi: .Some { value: Ffi {} }
@@ -10,6 +10,8 @@ Package {
         Dep { name: "rowproto", caps: [] }
         Dep { name: "rowconfig", caps: [.Fs] }
         Dep { name: "rowserver", caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }

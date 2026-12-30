@@ -368,7 +368,7 @@ pub struct ForwardReq {
 pub fn forward_http_request(
     req: ForwardReq,
     body: [u8],
-) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
     let auth_line = if req.auth_header.is_empty() { "" } else { "Authorization: ${req.auth_header}\r\n" }
     let ctok_line = if req.cluster_token.is_empty() { "" } else { "X-Bloodrow-Cluster-Token: ${req.cluster_token}\r\n" }
     let tp_line = if req.traceparent.is_empty() { "" } else { "traceparent: ${req.traceparent}\r\n" }

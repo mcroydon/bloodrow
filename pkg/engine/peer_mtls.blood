@@ -1,5 +1,5 @@
-/// Pure-Blood Peer mTLS 1.3 client transport (`pkg/tls` + `MTLS1`/`AUTH1` mutual X.509 proof)
-/// for `bloodrow` inter-node HRW write forwarding (`zero FFI`, `zero unsafe`).
+/// Peer mTLS 1.3 client transport (`pkg/tls` `tls.Tls` + `MTLS1`/`AUTH1` mutual X.509 proof)
+/// for `bloodrow` inter-node HRW write forwarding (`zero unsafe`).
 namespace rowstore;
 
 pub struct PeerTlsConfig {
@@ -23,15 +23,23 @@ priv fn mtls_zeroize(mut buf: Vec<u8>) {
     buf.clear()
 }
 
-priv fn mtls_seal_all(mut sess: tls.Session, plain: [u8], mut out: std.bytes.Bytes) -> bool {
+priv fn mtls_vec_from_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn mtls_seal_all(conn: tls.Conn, plain: [u8], mut out: std.bytes.Bytes) -> bool needs { tls.Tls } {
+    let tx_v: Vec<u8> = []
     let off = 0u64
     while off < plain.len() {
         let rem = plain.len() - off
         let n = if rem > 16_384u64 { 16_384u64 } else { rem }
-        let sres: Result<(), tls.Error> = try { .Ok(sess.seal(plain[off..(off + n)], mut out)?) } catch { e => .Err(e) }
+        let sres: Result<(), tls.Error> = try { tls.Tls.seal_pair(conn, plain[off..(off + n)], [], mut tx_v)?; .Ok(()) } catch { e => .Err(e) }
         if sres is .Err(_) { return false }
         off = off + n
     }
+    if !tx_v.is_empty() { out.push_bytes(tx_v.view_of()) }
     true
 }
 
@@ -44,11 +52,11 @@ priv fn mtls_send_buf(fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { s
 
 priv fn mtls_read_line(
     fd: std.os.Fd,
-    mut sess: tls.Session,
+    conn: tls.Conn,
     mut wire_rx: std.bytes.Bytes,
     mut plain_rx: std.bytes.Bytes,
     mut wire_tx: std.bytes.Bytes,
-) -> Option<str> needs { std.sys.Net } {
+) -> Option<str> needs { std.sys.Net, tls.Tls } {
     let loops = 0u32
     while loops < 64u32 {
         loops = loops + 1u32
@@ -62,22 +70,35 @@ priv fn mtls_read_line(
         }
         let n = try { std.sys.Net.recv(fd, mut wire_rx)? } catch { std.sys.IoError { .. } => return .None }
         if n == 0u64 { return .None }
-        while wire_rx.len() > 0u64 {
-            let ores: Result<tls.Opened, tls.Error> = try { .Ok(sess.open(mut wire_rx, mut plain_rx, mut wire_tx)?) } catch { e => .Err(e) }
-            if !mtls_send_buf(fd, mut wire_tx) { return .None }
+        let rx_v = mtls_vec_from_slice(wire_rx.view_of())
+        let plain_v: Vec<u8> = []
+        let tx_v: Vec<u8> = []
+        let before_rx = rx_v.len()
+        let ok = true
+        while !rx_v.is_empty() {
+            let ores: Result<tls.Opened, tls.Error> = try { .Ok(tls.Tls.open_record(conn, mut rx_v, mut plain_v, mut tx_v)?) } catch { e => .Err(e) }
+            if !tx_v.is_empty() {
+                wire_tx.push_bytes(tx_v.view_of())
+                tx_v.clear()
+                if !mtls_send_buf(fd, mut wire_tx) { ok = false; break }
+            }
             match ores {
                 .Ok(.NeedMore) => break
                 .Ok(.Data) => {}
                 .Ok(.Handled) => {}
-                .Ok(.PeerClosed) => return .None
-                .Err(_) => return .None
+                .Ok(.PeerClosed) => { ok = false; break }
+                .Err(_) => { ok = false; break }
             }
         }
+        let consumed = before_rx - rx_v.len()
+        if consumed > 0u64 { wire_rx.consume(consumed) }
+        if !plain_v.is_empty() { plain_rx.push_bytes(plain_v.view_of()) }
+        if !ok { return .None }
     }
     .None
 }
 
-/// Executes an HTTP/1.1 request over a pure-Blood Peer mTLS 1.3 tunnel (`pkg/tls` + `MTLS1`/`AUTH1`).
+/// Executes an HTTP/1.1 request over a Peer mTLS 1.3 tunnel (`tls.Tls` + `MTLS1`/`AUTH1`).
 pub fn peer_mtls_exchange(
     addr: str,
     pt: PeerTlsConfig,
@@ -85,7 +106,7 @@ pub fn peer_mtls_exchange(
     path: str,
     headers: str,
     body: [u8],
-) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
     let .Some((host, port)) = parse_hp_addr(addr) else { return .None }
     let ca_pem = try { std.sys.Fs.read(pt.ca_path)? } catch { std.sys.IoError { .. } => return .None }
     let cert_pem = try { std.sys.Fs.read(pt.cert_path)? } catch { std.sys.IoError { .. } => return .None }
@@ -114,81 +135,95 @@ pub fn peer_mtls_exchange(
     let wire_tx = std.bytes.Bytes.with_capacity(8192u64)
     let plain_rx = std.bytes.Bytes.with_capacity(8192u64)
 
-    let ccfg = tls.ClientConfig {
-        server_name: tls.ServerName.Dns { name: sni },
-        roots: move roots,
-        alpn: [],
-    }
-    let sess_opt: Option<tls.Session> = loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move ccfg, seed, now_ts)) {
-        let sres: Result<tls.Progress, tls.Error> = try { .Ok(hs.step(mut wire_rx, mut wire_tx)?) } catch { e => .Err(e) }
-        if !mtls_send_buf(fd, mut wire_tx) {
-            match move sres {
-                .Ok(.NeedMore { hs: w }) => { let _ = w.abort() }
-                .Ok(.Established { session, .. }) => session.abort()
-                .Err(_) => {}
-            }
-            break .None
+    let shared_roots = std.sync.Shared.new(move roots)
+    let conn_res: Result<tls.Conn, tls.Error> = try {
+        .Ok(tls.Tls.open_client(tls.ServerName.Dns { name: sni }, shared_roots, [], [], seed, now_ts)?)
+    } catch { e => .Err(e) }
+    std.sync.Shared.release(move shared_roots)
+    let .Ok(conn) = move conn_res else { return .None }
+
+    let established = loop {
+        let rx_v = mtls_vec_from_slice(wire_rx.view_of())
+        let tx_v: Vec<u8> = []
+        let before_rx = rx_v.len()
+        let sres: Result<tls.Step, tls.Error> = try { .Ok(tls.Tls.step(conn, mut rx_v, mut tx_v)?) } catch { e => .Err(e) }
+        let consumed = before_rx - rx_v.len()
+        if consumed > 0u64 { wire_rx.consume(consumed) }
+        if !tx_v.is_empty() {
+            wire_tx.push_bytes(tx_v.view_of())
+            if !mtls_send_buf(fd, mut wire_tx) { break false }
         }
-        match move sres {
-            .Ok(.Established { session, .. }) => break .Some(move session)
-            .Ok(.NeedMore { hs: w }) => {
+        match sres {
+            .Ok(.Established { .. }) => break true
+            .Ok(.NeedMore) => {
                 let n = try { std.sys.Net.recv(fd, mut wire_rx)? } catch { std.sys.IoError { .. } => 0u64 }
-                if n == 0u64 { let _ = w.abort(); break .None }
-                continue(move w)
+                if n == 0u64 { break false }
+                continue
             }
-            .Err(_) => break .None
+            _ => break false
         }
     }
-    let .Some(sess) = move sess_opt else { return .None }
+    if !established {
+        tls.Tls.close(move conn)
+        return .None
+    }
 
     // Peer mTLS 1.3 in-tunnel challenge-response (`MTLS1 <nonce>` -> `AUTH1 <cert_len> <sig_len>\n<der><sig>` -> `OK`).
-    let .Some(chal) = mtls_read_line(fd, mut sess, mut wire_rx, mut plain_rx, mut wire_tx) else {
-        sess.abort()
+    let .Some(chal) = mtls_read_line(fd, conn, mut wire_rx, mut plain_rx, mut wire_tx) else {
+        tls.Tls.close(move conn)
         return .None
     }
     if !chal.starts_with("MTLS1 ") {
-        sess.abort()
+        tls.Tls.close(move conn)
         return .None
     }
     let cb = std.bytes.of_str(chal)
     let nonce_hex = std.text.from_utf8_lossy(cb[6u64..cb.len()]).trim()
     let transcript = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
     let sig_res: Result<Vec<u8>, tls.BadSignature> = try { .Ok(cid.key.sign(transcript)?) } catch { e => .Err(e) }
-    let .Ok(sig) = sig_res else { sess.abort(); return .None }
+    let .Ok(sig) = sig_res else { tls.Tls.close(move conn); return .None }
     let leaf_der = cid.chain[0].view_of()
 
     let auth_buf = std.bytes.Bytes.with_capacity(32u64 + leaf_der.len() + sig.len())
     auth_buf.push_str("AUTH1 ${leaf_der.len()} ${sig.len()}\n")
     auth_buf.push_bytes(leaf_der)
     auth_buf.push_bytes(sig)
-    if !mtls_seal_all(mut sess, auth_buf.view_of(), mut wire_tx) || !mtls_send_buf(fd, mut wire_tx) {
-        sess.abort()
+    if !mtls_seal_all(conn, auth_buf.view_of(), mut wire_tx) || !mtls_send_buf(fd, mut wire_tx) {
+        tls.Tls.close(move conn)
         return .None
     }
 
-    let .Some(ok_line) = mtls_read_line(fd, mut sess, mut wire_rx, mut plain_rx, mut wire_tx) else {
-        sess.abort()
+    let .Some(ok_line) = mtls_read_line(fd, conn, mut wire_rx, mut plain_rx, mut wire_tx) else {
+        tls.Tls.close(move conn)
         return .None
     }
     if ok_line.trim() != "OK" {
-        sess.abort()
+        tls.Tls.close(move conn)
         return .None
     }
 
     // Send HTTP/1.1 request inside the mutually-authenticated TLS 1.3 tunnel!
     let head = "${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
-    if !mtls_seal_all(mut sess, std.bytes.of_str(head), mut wire_tx) { sess.abort(); return .None }
-    if !body.is_empty() && !mtls_seal_all(mut sess, body, mut wire_tx) { sess.abort(); return .None }
-    if !mtls_send_buf(fd, mut wire_tx) { sess.abort(); return .None }
+    if !mtls_seal_all(conn, std.bytes.of_str(head), mut wire_tx) { tls.Tls.close(move conn); return .None }
+    if !body.is_empty() && !mtls_seal_all(conn, body, mut wire_tx) { tls.Tls.close(move conn); return .None }
+    if !mtls_send_buf(fd, mut wire_tx) { tls.Tls.close(move conn); return .None }
 
     // Read HTTP/1.1 response until peer close / EOF.
     let done = false
     while !done && plain_rx.len() < 33_554_432u64 {
         let n = try { std.sys.Net.recv(fd, mut wire_rx)? } catch { std.sys.IoError { .. } => break }
         if n == 0u64 { break }
-        while wire_rx.len() > 0u64 {
-            let ores: Result<tls.Opened, tls.Error> = try { .Ok(sess.open(mut wire_rx, mut plain_rx, mut wire_tx)?) } catch { e => .Err(e) }
-            let _ = mtls_send_buf(fd, mut wire_tx)
+        let rx_v = mtls_vec_from_slice(wire_rx.view_of())
+        let plain_v: Vec<u8> = []
+        let tx_v: Vec<u8> = []
+        let before_rx = rx_v.len()
+        while !rx_v.is_empty() {
+            let ores: Result<tls.Opened, tls.Error> = try { .Ok(tls.Tls.open_record(conn, mut rx_v, mut plain_v, mut tx_v)?) } catch { e => .Err(e) }
+            if !tx_v.is_empty() {
+                wire_tx.push_bytes(tx_v.view_of())
+                tx_v.clear()
+                let _ = mtls_send_buf(fd, mut wire_tx)
+            }
             match ores {
                 .Ok(.NeedMore) => break
                 .Ok(.Data) => {}
@@ -197,9 +232,16 @@ pub fn peer_mtls_exchange(
                 .Err(_) => { done = true; break }
             }
         }
+        let consumed = before_rx - rx_v.len()
+        if consumed > 0u64 { wire_rx.consume(consumed) }
+        if !plain_v.is_empty() { plain_rx.push_bytes(plain_v.view_of()) }
     }
-    sess.close_notify(mut wire_tx)
-    let _ = mtls_send_buf(fd, mut wire_tx)
+    let close_v: Vec<u8> = []
+    let _ = tls.Tls.close_notify(move conn, mut close_v)
+    if !close_v.is_empty() {
+        wire_tx.push_bytes(close_v.view_of())
+        let _ = mtls_send_buf(fd, mut wire_tx)
+    }
 
     let view = plain_rx.view_of()
     let hend_opt: Option<u64> = if view.len() >= 4u64 {
