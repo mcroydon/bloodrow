@@ -91,13 +91,12 @@ priv fn otel_runtime_from_env() -> OtelRuntime needs { std.sys.Env, std.sys.Rand
         max_queue_size: 2048u64,
         max_export_batch_size: 64u64,
         scheduled_delay_ms: 500u64,
-        export_timeout_ms: 2000u64,
     }
     let bp = otel.BatchProcessor.new(res.clone(), bcfg)
     OtelRuntime { enabled: true, endpoint: ep, resource: move res, tracer: move tr, batch: move bp }
 }
 
-priv fn otel_post_json(ep: OtelEndpoint, payload: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn otel_post_json(ep: OtelEndpoint, payload: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let saddr = try { std.sys.SocketAddr.parse_ip(ep.host, ep.port)? } catch { std.Malformed { .. } => return false }
     let fd = try { std.sys.Net.connect(saddr, .Some(std.os.Timespec { sec: 0i64, nsec: 200_000_000i64 }))? } catch { std.sys.IoError { .. } => return false }
     let _nb = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
@@ -160,7 +159,7 @@ priv fn otel_post_json(ep: OtelEndpoint, payload: str) -> bool needs { std.sys.C
     ok
 }
 
-priv fn otel_flush_now(mut rt: OtelRuntime, now_ms: u64, force: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn otel_flush_now(mut rt: OtelRuntime, now_ms: u64, force: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     if !rt.enabled || rt.batch.is_empty() { return }
     if !force && rt.batch.len() < 16u64 && !rt.batch.should_flush(now_ms) { return }
     let .Some(ep) = rt.endpoint else { return }
@@ -175,7 +174,7 @@ priv fn otel_flush_now(mut rt: OtelRuntime, now_ms: u64, force: bool) needs { st
     }
 }
 
-priv fn otel_maybe_flush(mut rt: OtelRuntime, now_ms: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn otel_maybe_flush(mut rt: OtelRuntime, now_ms: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     otel_flush_now(mut rt, now_ms, false)
 }
 
@@ -211,7 +210,7 @@ priv fn otel_finish_http_span(
     move sp_opt: Option<otel.Span>,
     status_line: str,
     now_ms: u64,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let .Some(sp) = move sp_opt else { return }
     let code = otel_status_code_from_line(status_line)
     sp.set_int("http.response.status_code", code)

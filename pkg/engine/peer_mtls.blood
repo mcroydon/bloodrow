@@ -180,7 +180,7 @@ pub fn peer_mtls_exchange(
 
     let shared_roots = std.sync.Shared.new(move roots)
     let conn_res: Result<tls.Conn, tls.Error> = try {
-        .Ok(tls.Tls.open_client(tls.ServerName.Dns { name: sni }, shared_roots, [], [], seed, now_ts)?)
+        .Ok(tls.Tls.open_client(tls.ServerName.Dns { name: sni }, shared_roots, [], [], [], seed, now_ts)?)
     } catch { e => .Err(e) }
     std.sync.Shared.release(move shared_roots)
     let .Ok(conn) = move conn_res else { return .None }

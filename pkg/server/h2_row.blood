@@ -30,7 +30,7 @@ priv fn h2_open_row_conn(
     raw_fd: i32,
     mut st: SlotTls,
     mut wire_tx: std.bytes.Bytes,
-) -> Option<http.H2Conn> needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } {
+) -> Option<http.H2Conn> needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.os.Libc } {
     let key = try { std.crypto.SipKey.random()? } catch {
         std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16])
     }
@@ -107,7 +107,7 @@ priv fn send_h2_row_response(
     mut h2_opt: Option<http.H2Conn>,
     stream_id: u32,
     move resp: HttpResponse,
-) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls, std.os.Libc } {
     let taken = std.mem.replace(mut h2_opt, .None)
     let .Some(c) = move taken else { return false }
     let code = h2_status_code_of(resp.status)

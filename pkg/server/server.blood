@@ -72,7 +72,7 @@ priv fn close_conn(
     mut conn_h2: Vec<Option<http.H2Conn>>,
     mut poll: std.sys.Poller,
     idx: u64,
-) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls, std.os.Libc } {
     if !conns[idx].alive { return }
     let rfd = conns[idx].raw_fd
     conns[idx].alive = false
@@ -88,7 +88,7 @@ priv fn close_conn(
     }
 }
 
-priv fn send_vectored(raw_fd: i32, head: [u8], body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn send_vectored(raw_fd: i32, head: [u8], body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let f = std.os.from_raw(raw_fd)
     let h_off = 0u64
     let b_off = 0u64
@@ -115,7 +115,7 @@ priv fn send_vectored(raw_fd: i32, head: [u8], body: [u8]) -> bool needs { std.s
     ok
 }
 
-priv fn flush_wire_tx(raw_fd: i32, mut wire_tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn flush_wire_tx(raw_fd: i32, mut wire_tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     if wire_tx.len() == 0u64 { return true }
     let empty: [u8; 0] = []
     let ok = send_vectored(raw_fd, wire_tx.view_of(), empty)
@@ -129,7 +129,7 @@ priv fn send_raw_conn(
     mut wire_tx: std.bytes.Bytes,
     head: [u8],
     body: [u8],
-) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls, std.os.Libc } {
     if slot_tls_is_plain(st) {
         return send_vectored(raw_fd, head, body)
     }
@@ -138,7 +138,7 @@ priv fn send_raw_conn(
     flush_wire_tx(raw_fd, mut wire_tx)
 }
 
-priv fn send_response(raw_fd: i32, mut st: SlotTls, mut wire_tx: std.bytes.Bytes, resp: HttpResponse, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+priv fn send_response(raw_fd: i32, mut st: SlotTls, mut wire_tx: std.bytes.Bytes, resp: HttpResponse, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls, std.os.Libc } {
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
     let head = "HTTP/1.1 ${resp.status}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: ${conn_hdr}\r\nX-Content-Type-Options: nosniff\r\nServer: bloodrow/${rowproto.BLOODROW_VERSION}\r\n${resp.extra_headers}\r\n"
     let hb = std.bytes.of_str(head)
@@ -487,7 +487,7 @@ priv fn status_line_for(code: u16) -> str {
 
 /// Runs the `bloodrow` HTTP/1.1 + HTTP/2 (`h2` ALPN & `h2c`) / native AWS-LC TLS 1.3 & Peer mTLS rowserver.
 pub fn run(config: rowconfig.Config) -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls, crypto.Crypto
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls, crypto.Crypto, std.os.Libc
 } fails { RunError } {
     let adv = if !config.advertise_addr.is_empty() { config.advertise_addr.clone() } else { "${config.bind_host}:${config.bind_port}" }
     let eng_cfg = rowstore.Config {

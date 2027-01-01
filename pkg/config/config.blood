@@ -339,7 +339,7 @@ priv fn apply_yaml_mapping(mut cfg: Config, doc: yaml.Doc, node: yaml.NodeId) fa
 }
 
 priv fn parse_yaml_config(text: str) -> Config fails { Error } {
-    let doc = try { yaml.parse(text)? } catch { e => fail Error { detail: "YAML parse error at ${e.line}:${e.col}" } }
+    let doc = try { yaml.Doc.parse(text)? } catch { e => fail Error { detail: "YAML parse error at ${e.line}:${e.col}" } }
     let cfg = Config.default()
     let .Some(root) = doc.root_id() else { validate(cfg)?; return cfg }
     apply_yaml_mapping(mut cfg, doc, root)?

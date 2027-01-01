@@ -1,6 +1,6 @@
 # bloodrow
 
-**Pure-Blood Serverless Edge SQLite Database Engine & Service** (`Blood 0.0.28`, `0 unsafe`, `0` lint findings) — built on Blood's zero-FFI first-party [`bsqlite`](https://github.com/anomalyco/blood) engine (real SQLite 3 `.sqlite` files readable by standard `sqlite3`), with **HTTP/2**, **statically-linked AWS-LC TLS 1.3 & Ed25519 Peer mTLS**, **opt-in Cloudflare D1 v4 REST compatibility (`--d1-compat`)**, and **OpenTelemetry**.
+**Pure-Blood Serverless Edge SQLite Database Engine & Service** (`Blood 0.0.30`, `0 unsafe`, `0` lint findings) — built on Blood's zero-FFI first-party [`bsqlite`](https://github.com/anomalyco/blood) engine (real SQLite 3 `.sqlite` files readable by standard `sqlite3`), with **HTTP/2**, **statically-linked AWS-LC TLS 1.3 & Ed25519 Peer mTLS**, **opt-in Cloudflare D1 v4 REST compatibility (`--d1-compat`)**, and **OpenTelemetry**.
 
 `bloodrow` scales **down** to zero-socket native embedded libraries inside [`bloodmist`](https://github.com/mcroydon/bloodmist) or single-binary standalone servers, and scales **up** to multi-node distributed clusters using HRW Rendezvous placement, transparent primary write forwarding, [`bloodpact`](https://github.com/mcroydon/bloodpact) Multi-VSR + PAR CAS-fenced replication, and [`b4`](https://github.com/mcroydon/b4) (`4+2` Reed-Solomon) point-in-time snapshots and fast replica hydration.
 
